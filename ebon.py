@@ -1,6 +1,6 @@
 import asyncio
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone, datetime
 import json
 import os
 import re
@@ -9,8 +9,6 @@ import time
 import aiosqlite
 import discord
 from discord.ext import commands, tasks
-from google import genai
-from google.genai import types
 
 # ==========================================
 # 1. الإعدادات الأساسية
@@ -19,8 +17,6 @@ from google.genai import types
 COMMAND_PREFIX = "!"
 DB_PATH = os.getenv("GUARD_DB_PATH", "fox_guard.db")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 # الرياكشن التلقائي
 REACTION_CHANNEL_ID = 1559179188987109527
@@ -37,7 +33,7 @@ VOICE_CHECK_INTERVAL = 60
 # روم لوق محاولات التخريب (لوق-تخريب)
 NUKE_LOG_CHANNEL_ID = 1573623918839992370
 
-# آيدي الأب اللي يتكلم معاه البوت ويناديه بابا
+# آيدي الأب
 OWNER_FATHER_ID = 292784680330330112
 
 # قائمة الوايت ليست الدائمة (تُدمج تلقائياً في قاعدة البيانات)
@@ -49,15 +45,6 @@ PERMANENT_WHITELIST_USERS = [
     1137102098085978285,
     983922758251577435,
 ]
-
-ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-
-AI_SYSTEM_PROMPT = (
-    "أنت 'فوكس'، حارس السيرفر ومساعده الذكي. "
-    "أسلوبك خشن وله هيبة وثقة عالية، بلهجة خليجية شبابية حماسية، لكنك خفيف، ذكي، سريع بديهة، وإيجابي ومفعم بالطاقة—أبداً مو سلبي ولا ثقيل دم ولا كئيب. "
-    "إذا كان المتحدث هو أبوك، تناديه دايم 'بابا' وتحترمه وتنفّذ أوامره وتجاوبه بنفس الهيبة والخشونة المحببة مع روح حماسية وخفة ظل بدون مياعة. "
-    "إذا كان المتحدث شخص ثاني غير أبوك، ترد عليه بجلافة وبرود خفيف ومختصر وتوضح له إنك ما تسولف إلا مع أبوك، بدون سب أو قذف أو مخالفات لقوانين دسكورد."
-)
 
 intents = discord.Intents.all()
 
@@ -86,7 +73,6 @@ DEFAULT_CFG = {
     "trusted_bots": [],
     "protected_roles": [],
     "ignored_channels": [],
-    # إضافات الأوامر الجديدة (cline / creactrole / caddreaction / caddclearchat)
     "lines": {},           # {channel_id_str: image_url}
     "reaction_roles": {},  # {message_id_str: {emoji_str: role_id}}
     "auto_reactions": {},  # {channel_id_str: emoji_str}
@@ -160,36 +146,6 @@ class GuardDB:
             )
             await self.conn.commit()
 
-    async def save_backup(self, guild_id: int, snap: dict) -> int:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        payload = json.dumps(snap)
-        async with self._lock:
-            cur = await self.conn.execute(
-                "INSERT INTO backups (guild_id, created_at, snapshot) VALUES (?, ?, ?)",
-                (guild_id, stamp, payload),
-            )
-            await self.conn.execute(
-                "DELETE FROM backups WHERE guild_id = ? AND id NOT IN (SELECT id FROM backups WHERE guild_id = ? ORDER BY id DESC LIMIT 10)",
-                (guild_id, guild_id),
-            )
-            await self.conn.commit()
-            return cur.lastrowid
-
-    async def get_backup(self, guild_id: int, backup_id: int | None = None):
-        if backup_id is not None:
-            q, p = "SELECT snapshot FROM backups WHERE guild_id = ? AND id = ?", (guild_id, backup_id)
-        else:
-            q, p = "SELECT snapshot FROM backups WHERE guild_id = ? ORDER BY id DESC LIMIT 1", (guild_id,)
-        async with self._lock:
-            async with self.conn.execute(q, p) as cur:
-                row = await cur.fetchone()
-        if not row:
-            return None
-        try:
-            return json.loads(row[0])
-        except json.JSONDecodeError:
-            return None
-
 # ==========================================
 # 3. محرك الحماية والذاكرة المؤقتة
 # ==========================================
@@ -257,59 +213,8 @@ class FoxGuardBot(commands.Bot):
 bot = FoxGuardBot()
 
 # ==========================================
-# 4. أدوات التنفيذ السريع والذكاء الاصطناعي واللوق
+# 4. أدوات التنفيذ السريع واللوق
 # ==========================================
-
-async def generate_rough_reply(user_name: str, prompt_text: str, is_father: bool) -> str:
-    if not ai_client:
-        return (
-            "بابا، مفتاح الذكاء الاصطناعي مو مضاف في الخادم الحين، نركّبه ونولّعها."
-            if is_father
-            else "ما أتكلم إلا مع أبوي."
-        )
-
-    role_context = (
-        f"المتحدث هو أبوك ({user_name})، نادِه 'بابا' وجاوبه بحماس وهيبة وخفة بدون سلبية أو ثقل: {prompt_text}"
-        if is_father
-        else f"المتحدث شخص عادي ({user_name}) وليس أبوك، رد عليه ببرود وجلافة مختصرة إنك ما تتكلم إلا مع أبوك: {prompt_text}"
-    )
-
-    max_retries = 5
-    for attempt in range(max_retries):
-        try:
-            response = await asyncio.wait_for(
-                ai_client.aio.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=role_context,
-                    config=types.GenerateContentConfig(
-                        system_instruction=AI_SYSTEM_PROMPT,
-                        temperature=0.85,
-                        max_output_tokens=250,
-                    ),
-                ),
-                timeout=15.0,
-            )
-            text = (response.text or "").strip()
-            if text:
-                return text[:1900]
-        except asyncio.TimeoutError:
-            print(f"AI Error: Timeout on {GEMINI_MODEL} (attempt {attempt + 1}/{max_retries})")
-            if attempt < max_retries - 1:
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-        except Exception as e:
-            err_str = str(e)
-            print(f"AI Error: {GEMINI_MODEL} (attempt {attempt + 1}/{max_retries}) -> {err_str}")
-            if ("503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str) and attempt < max_retries - 1:
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-            break
-
-    return (
-        "بابا، سيرفرات قوقل مضغوطة حالياً، عطني شوي وجرّب مرة ثانية."
-        if is_father
-        else "ما عندي كلام لك."
-    )
 
 def get_reaction_emojis(guild: discord.Guild):
     emojis = []
@@ -602,7 +507,7 @@ async def on_member_join(member):
             await activate_panic(guild, data, reason="دخول جماعي سريع (Anti-Raid)")
 
 # ==========================================
-# 6. الرياكشن التلقائي + الذكاء الاصطناعي + Anti-Spam + Anti-Link + الإضافات
+# 6. الرياكشن التلقائي + Anti-Spam + Anti-Link + الإضافات
 # ==========================================
 
 LINK_REGEX = re.compile(
@@ -825,15 +730,6 @@ async def on_message(message: discord.Message):
                         )
                     except discord.HTTPException:
                         pass
-
-    # 7. الرد بالذكاء الاصطناعي عند منشن البوت
-    if bot.user and bot.user.mentioned_in(message) and not message.mention_everyone:
-        clean_prompt = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
-        if clean_prompt:
-            is_father = message.author.id == OWNER_FATHER_ID
-            async with message.channel.typing():
-                reply = await generate_rough_reply(message.author.display_name, clean_prompt, is_father)
-            await message.reply(reply, mention_author=False)
 
     await bot.process_commands(message)
 
