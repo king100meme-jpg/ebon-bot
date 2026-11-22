@@ -709,10 +709,116 @@ def _message_has_media(message: discord.Message) -> bool:
     lowered = message.content.lower()
     return any(ext in lowered for ext in MEDIA_EXTS)
 
+def build_chelp_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="أوامر أخرى — Commands List",
+        color=discord.Color.from_rgb(43, 45, 49),
+    )
+
+    items = [
+        ("`cline`", "ترسل بعد كل رسالة في الروم line يحدد صورة"),
+        ("`cunlike`", "من الروم الحالي line يلغي نظام"),
+        ("`creactrole`", "يربط رياكشن في رسالة مع رول"),
+        ("`cremovereactrole`", "يحذف ربط رياكشن رول من رسالة"),
+        ("`caddreaction`", "تفعيل رياكشن تلقائي على الميديا في الروم الحالي أو روم محدد"),
+        ("`cremovereaction`", "ايقاف الرياكشن التلقائي في الروم الحالي أو روم محدد"),
+        ("`creactionlist`", "عرض رومات الرياكشن التلقائي"),
+        ("`caddclearchat`", "حذف الرسائل النصية تلقائيا في روم الميديا"),
+        ("`cremoveclearchat`", "ايقاف الحذف التلقائي في روم"),
+        ("`cclearchatlist`", "عرض رومات الحذف التلقائي"),
+        ("`cclear`", "هذا الامر يساعد على مسح رسائل من الروم"),
+        ("`cclearme`", "يحذف جميع رسائلك التي يستطيع البوت الوصول إليها في السيرفر"),
+        ("`caddwhitelist`", "هذا الامر يساعد على اضافة عضو للوايت ليست"),
+        ("`cremovewhitelist`", "هذا الامر يساعد على ازالة عضو من الوايت ليست"),
+        ("`cviewwhitelist`", "هذا الامر يساعد على استعراض جميع الوايت ليست"),
+        ("`cclearwhitelist`", "هذا الامر يساعد على ازالة جميع الوايت ليست"),
+        ("`cunbanall`", "هذا الامر يساعد على فك الباند عن الجميع"),
+        ("`cunmuteall`", "هذا الامر يساعد على فك الميوت عن الجميع"),
+    ]
+
+    embed.description = "\n\n".join(f"{cmd} - **{desc}**" for cmd, desc in items)
+    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2991/2991108.png")
+    embed.set_footer(text="Night")
+    return embed
+
+class OtherCommandsSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label="أوامر أخرى", value="all_other", description="عرض جميع أوامر القائمة الإضافية"),
+            discord.SelectOption(label="نظام الخط (cline / cunlike)", value="line_sys", description="cline <رابط/صورة> | cunlike"),
+            discord.SelectOption(label="الرياكشن رول", value="react_role", description="creactrole <msg_id> <emoji> <@role>"),
+            discord.SelectOption(label="رياكشن الميديا التلقائي", value="auto_react", description="caddreaction <emoji> [#channel]"),
+            discord.SelectOption(label="الحذف التلقائي للميديا", value="auto_clear", description="caddclearchat [#channel]"),
+            discord.SelectOption(label="المسح والوايت ليست والحماية", value="mod_wl", description="cclear | cclearme | caddwhitelist | cunbanall | cunmuteall"),
+        ]
+        super().__init__(placeholder="أوامر أخرى", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        choice = self.values[0]
+        if choice == "all_other":
+            await interaction.response.edit_message(embed=build_chelp_embed(), view=self.view)
+            return
+
+        detail_map = {
+            "line_sys": (
+                "نظام الخط — Line System",
+                "`cline <رابط أو صورة>` — إرسال الخط بعد كل رسالة في الروم\n"
+                "`cunlike` — إلغاء الخط من الروم الحالي",
+            ),
+            "react_role": (
+                "الرياكشن رول — Reaction Roles",
+                "`creactrole <آيدي الرسالة> <إيموجي> <@رتبة>` — ربط رياكشن برتبة\n"
+                "`cremovereactrole <آيدي الرسالة> <إيموجي>` — إزالة الربط",
+            ),
+            "auto_react": (
+                "الرياكشن التلقائي على الميديا",
+                "`caddreaction <إيموجي> [#روم]` — تفعيل الرياكشن التلقائي\n"
+                "`cremovereaction [#روم]` — إيقاف الرياكشن التلقائي\n"
+                "`creactionlist` — عرض الرومات المفعلة",
+            ),
+            "auto_clear": (
+                "الحذف التلقائي للرسائل النصية",
+                "`caddclearchat [#روم]` — حذف الرسائل غير الميديا تلقائياً\n"
+                "`cremoveclearchat [#روم]` — إيقاف الحذف التلقائي\n"
+                "`cclearchatlist` — عرض الرومات المفعلة",
+            ),
+            "mod_wl": (
+                "المسح، الوايت ليست، وفك الباند والميوت",
+                "`cclear [عدد]` — مسح رسائل من الروم\n"
+                "`cclearme [عدد]` — حذف رسائلك في السيرفر\n"
+                "`caddwhitelist <@عضو/آيدي>` — إضافة للوايت ليست\n"
+                "`cremovewhitelist <@عضو/آيدي>` — إزالة من الوايت ليست\n"
+                "`cviewwhitelist` — عرض الوايت ليست\n"
+                "`cclearwhitelist` — مسح الوايت ليست الإضافية\n"
+                "`cunbanall` — فك الباند عن الجميع\n"
+                "`cunmuteall` — فك الميوت عن الجميع",
+            ),
+        }
+
+        title, desc = detail_map[choice]
+        sub_embed = discord.Embed(
+            title=title,
+            description=desc,
+            color=discord.Color.from_rgb(43, 45, 49),
+        )
+        sub_embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2991/2991108.png")
+        sub_embed.set_footer(text="Night")
+        await interaction.response.edit_message(embed=sub_embed, view=self.view)
+
+class OtherCommandsView(discord.ui.View):
+    def __init__(self, timeout: float = 180):
+        super().__init__(timeout=timeout)
+        self.add_item(OtherCommandsSelect())
+
 @bot.event
 async def on_message(message):
     if message.author.bot or message.guild is None:
         await bot.process_commands(message)
+        return
+
+    # استجابة مباشرة لكلمة chelp بدون بادئة !
+    if message.content.strip().lower() == "chelp":
+        await message.reply(embed=build_chelp_embed(), view=OtherCommandsView(), mention_author=False)
         return
 
     data = await bot.cfg(message.guild.id)
@@ -966,37 +1072,7 @@ async def restore_cmd(ctx, backup_id: int | None = None):
 
 @bot.command(name="chelp")
 async def chelp_cmd(ctx):
-    embed = discord.Embed(
-        title="Commands List — أوامر أخرى",
-        color=discord.Color.from_rgb(43, 45, 49),
-    )
-
-    items = [
-        ("`cline`", "ترسل بعد كل رسالة في الروم line يحدد صورة"),
-        ("`cunlike`", "من الروم الحالي line يلغي نظام"),
-        ("`creactrole`", "يربط رياكشن في رسالة مع رول"),
-        ("`cremovereactrole`", "يحذف ربط رياكشن رول من رسالة"),
-        ("`caddreaction`", "تفعيل رياكشن تلقائي على الميديا في الروم الحالي أو روم محدد"),
-        ("`cremovereaction`", "ايقاف الرياكشن التلقائي في الروم الحالي أو روم محدد"),
-        ("`creactionlist`", "عرض رومات الرياكشن التلقائي"),
-        ("`caddclearchat`", "حذف الرسائل النصية تلقائيا في روم الميديا"),
-        ("`cremoveclearchat`", "ايقاف الحذف التلقائي في روم"),
-        ("`cclearchatlist`", "عرض رومات الحذف التلقائي"),
-        ("`cclear`", "هذا الامر يساعد على مسح رسائل من الروم"),
-        ("`cclearme`", "يحذف جميع رسائلك التي يستطيع البوت الوصول إليها في السيرفر"),
-        ("`caddwhitelist`", "هذا الامر يساعد على اضافة عضو للوايت ليست"),
-        ("`cremovewhitelist`", "هذا الامر يساعد على ازالة عضو من الوايت ليست"),
-        ("`cviewwhitelist`", "هذا الامر يساعد على استعراض جميع الوايت ليست"),
-        ("`cclearwhitelist`", "هذا الامر يساعد على ازالة جميع الوايت ليست"),
-        ("`cunbanall`", "هذا الامر يساعد على فك الباند عن الجميع"),
-        ("`cunmuteall`", "هذا الامر يساعد على فك الميوت عن الجميع"),
-    ]
-
-    embed.description = "\n\n".join(f"{cmd} - **{desc}**" for cmd, desc in items)
-    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2991/2991108.png")
-    embed.set_footer(text="Night")
-
-    await ctx.reply(embed=embed, mention_author=False)
+    await ctx.reply(embed=build_chelp_embed(), view=OtherCommandsView(), mention_author=False)
 
 
 # --- نظام الخط (cline / cunlike) ---
