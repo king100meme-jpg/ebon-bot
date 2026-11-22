@@ -86,6 +86,11 @@ DEFAULT_CFG = {
     "trusted_bots": [],
     "protected_roles": [],
     "ignored_channels": [],
+    # إضافات الأوامر الجديدة (cline / creactrole / caddreaction / caddclearchat)
+    "lines": {},           # {channel_id_str: image_url}
+    "reaction_roles": {},  # {message_id_str: {emoji_str: role_id}}
+    "auto_reactions": {},  # {channel_id_str: emoji_str}
+    "auto_clear": [],      # [channel_id_int, ...]
 }
 
 # ==========================================
@@ -325,6 +330,13 @@ async def is_trusted(guild: discord.Guild, user: discord.abc.User | None) -> boo
         return True
     data = await bot.cfg(guild.id)
     return user.id in data["trusted_users"] or user.id in data["trusted_bots"]
+
+async def can_manage_trust(guild: discord.Guild, member: discord.Member) -> bool:
+    if await is_trusted(guild, member):
+        return True
+    if guild.me and member.top_role.position > guild.me.top_role.position:
+        return True
+    return False
 
 async def diag_log(guild: discord.Guild, text: str):
     """لوق محاولات التخريب والأحداث الأمنية"""
@@ -681,7 +693,7 @@ async def on_member_join(member):
             await activate_panic(guild, data, reason="دخول جماعي سريع (Anti-Raid)")
 
 # ==========================================
-# 6. الرياكشن التلقائي + الذكاء الاصطناعي + Anti-Spam + Anti-Link
+# 6. الرياكشن التلقائي + الذكاء الاصطناعي + Anti-Spam + Anti-Link + الإضافات
 # ==========================================
 
 LINK_REGEX = re.compile(
@@ -689,13 +701,26 @@ LINK_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".webm")
+
+def _message_has_media(message: discord.Message) -> bool:
+    if message.attachments:
+        return True
+    lowered = message.content.lower()
+    return any(ext in lowered for ext in MEDIA_EXTS)
+
 @bot.event
 async def on_message(message):
     if message.author.bot or message.guild is None:
         await bot.process_commands(message)
         return
 
-    # الرياكشن التلقائي
+    data = await bot.cfg(message.guild.id)
+    cid_str = str(message.channel.id)
+    has_media = _message_has_media(message)
+    is_cmd = message.content.startswith(COMMAND_PREFIX) or message.content.lower().startswith("c")
+
+    # الرياكشن التلقائي الأساسي للبوت
     if message.channel.id == REACTION_CHANNEL_ID:
         for idx, emoji in enumerate(get_reaction_emojis(message.guild), start=1):
             try:
@@ -703,6 +728,13 @@ async def on_message(message):
                 await asyncio.sleep(0.3)
             except discord.HTTPException as err:
                 print(f"❌ خطأ الرياكشن رقم {idx} ({emoji}) | status={err.status} | code={err.code}: {err.text}")
+
+    # الرياكشن التلقائي المضاف عبر caddreaction
+    if cid_str in data.get("auto_reactions", {}) and has_media:
+        try:
+            await message.add_reaction(data["auto_reactions"][cid_str])
+        except discord.HTTPException:
+            pass
 
     # الرد بالذكاء الاصطناعي عند منشن البوت أو الرد على رسالته
     is_mentioned = bot.user in message.mentions
@@ -723,10 +755,27 @@ async def on_message(message):
         await bot.process_commands(message)
         return
 
-    data = await bot.cfg(message.guild.id)
     mods = data["modules"]
 
+    # حذف الرسائل النصية تلقائياً في رومات الميديا المفعّل فيها caddclearchat
+    if (
+        message.channel.id in data.get("auto_clear", [])
+        and not has_media
+        and not is_cmd
+        and not await is_trusted(message.guild, message.author)
+    ):
+        try:
+            await message.delete()
+            return
+        except discord.HTTPException:
+            pass
+
     if await is_trusted(message.guild, message.author) or message.channel.id in data["ignored_channels"]:
+        if cid_str in data.get("lines", {}) and not is_cmd:
+            try:
+                await message.channel.send(data["lines"][cid_str])
+            except discord.HTTPException:
+                pass
         await bot.process_commands(message)
         return
 
@@ -754,7 +803,56 @@ async def on_message(message):
                 pass
             return
 
+    # إرسال الخط بعد كل رسالة في الروم المحدد عبر cline
+    if cid_str in data.get("lines", {}) and not is_cmd:
+        try:
+            await message.channel.send(data["lines"][cid_str])
+        except discord.HTTPException:
+            pass
+
     await bot.process_commands(message)
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or (bot.user and payload.user_id == bot.user.id):
+        return
+    data = await bot.cfg(payload.guild_id)
+    mid = str(payload.message_id)
+    emoji_str = str(payload.emoji)
+    role_id = data.get("reaction_roles", {}).get(mid, {}).get(emoji_str)
+    if not role_id:
+        return
+    guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    role = guild.get_role(role_id)
+    member = payload.member or guild.get_member(payload.user_id)
+    if role and member:
+        try:
+            await member.add_roles(role, reason="[Fox Guard] Reaction Role")
+        except discord.HTTPException:
+            pass
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or (bot.user and payload.user_id == bot.user.id):
+        return
+    data = await bot.cfg(payload.guild_id)
+    mid = str(payload.message_id)
+    emoji_str = str(payload.emoji)
+    role_id = data.get("reaction_roles", {}).get(mid, {}).get(emoji_str)
+    if not role_id:
+        return
+    guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    role = guild.get_role(role_id)
+    member = guild.get_member(payload.user_id)
+    if role and member:
+        try:
+            await member.remove_roles(role, reason="[Fox Guard] Reaction Role Removed")
+        except discord.HTTPException:
+            pass
 
 # ==========================================
 # 7. Panic Mode + Trust System + Backup/Restore
@@ -788,13 +886,17 @@ async def deactivate_panic(guild: discord.Guild, data: dict):
 
 def trust_guard():
     async def pred(ctx):
-        if not ctx.guild:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
             return False
-        if await is_trusted(ctx.guild, ctx.author):
+        if await can_manage_trust(ctx.guild, ctx.author):
             return True
-        await ctx.reply("❌ هذا الأمر متاح للمالك أو الموثوقين فقط.")
+        await ctx.reply("❌ هذا الأمر متاح للأونر أو الموثوقين أو أصحاب الرتب الأعلى من البوت فقط.")
         return False
     return commands.check(pred)
+
+def _extract_user_id(raw: str) -> int | None:
+    cleaned = re.sub(r"[<@!>]", "", raw).strip()
+    return int(cleaned) if cleaned.isdigit() else None
 
 @bot.command(name="panic")
 @trust_guard()
@@ -819,41 +921,345 @@ async def trust_cmd(ctx, kind: str, action: str, target: str):
     }
     key = kind_map.get(kind.lower())
     if not key:
-        return await ctx.reply("❌ استخدم: `user` أو `bot` أو `role` أو `channel`")
+        return await ctx.reply("❌ استخدم: `user` أو `bot` أو `role` أو `channel`.")
 
-    digits = re.sub(r"\D", "", target)
-    if not digits:
-        return await ctx.reply("❌ أدخل ID أو منشن صحيح.")
-    tid = int(digits)
+    tid = _extract_user_id(target)
+    if tid is None:
+        return await ctx.reply("❌ آيدي أو منشن غير صالح.")
 
-    if action.lower() in ("add", "+", "اضافة"):
+    act = action.lower()
+    if act in ("add", "+"):
         if tid not in data[key]:
             data[key].append(tid)
             await bot.set_cfg(ctx.guild.id, data)
-        await ctx.reply(f"✅ أُضيف `{tid}` إلى `{key}`.")
-    elif action.lower() in ("remove", "-", "حذف"):
+        await ctx.reply(f"✅ تمت الإضافة (`{tid}`) إلى `{key}`.")
+    elif act in ("remove", "del", "-"):
         if key == "trusted_users" and tid in PERMANENT_WHITELIST_USERS:
-            return await ctx.reply("⚠️ هذا المستخدم ضمن قائمة الوايت ليست الدائمة في الكود ولا يمكن حذفه بالأمر.")
+            return await ctx.reply("⚠️ هذا المستخدم ضمن الوايت ليست الدائمة ولا يمكن حذفه من هنا.")
         if tid in data[key]:
             data[key].remove(tid)
             await bot.set_cfg(ctx.guild.id, data)
-        await ctx.reply(f"🗑️ أُزيل `{tid}` من `{key}`.")
+        await ctx.reply(f"✅ تمت الإزالة (`{tid}`) من `{key}`.")
+    else:
+        await ctx.reply("❌ استخدم `add` أو `remove`.")
 
 @bot.command(name="backup")
 @trust_guard()
 async def backup_cmd(ctx):
-    bid = await bot.db.save_backup(ctx.guild.id, snapshot_guild(ctx.guild))
-    await ctx.reply(f"💾 تم حفظ النسخة الاحتياطية بنجاح برقم `#{bid}`.")
+    snap = snapshot_guild(ctx.guild)
+    bid = await bot.db.save_backup(ctx.guild.id, snap)
+    await ctx.reply(f"💾 تم حفظ نسخة احتياطية برقم **`#{bid}`**.")
 
 @bot.command(name="restore")
 @trust_guard()
 async def restore_cmd(ctx, backup_id: int | None = None):
     snap = await bot.db.get_backup(ctx.guild.id, backup_id)
     if not snap:
-        return await ctx.reply("❌ لم يتم العثور على نسخة احتياطية مطابقة.")
-    status_msg = await ctx.reply("⏳ جاري استعادة الرتب والتصنيفات والرومات...")
+        return await ctx.reply("❌ لم يتم العثور على نسخة احتياطية.")
+    status = await ctx.reply("♻️ جاري استعادة الرتب والرومات...")
     await apply_guild_restore(ctx.guild, snap)
-    await status_msg.edit(content="✅ تمت استعادة بيانات السيرفر بنجاح.")
+    await status.edit(content="✅ تمت عملية الاستعادة بنجاح.")
+
+# ==========================================
+# 8. قائمة المساعدة (chelp) والأوامر الإضافية
+# ==========================================
+
+@bot.command(name="chelp")
+async def chelp_cmd(ctx):
+    embed = discord.Embed(
+        title="Commands List — أوامر أخرى",
+        color=discord.Color.from_rgb(43, 45, 49),
+    )
+
+    items = [
+        ("`cline`", "ترسل بعد كل رسالة في الروم line يحدد صورة"),
+        ("`cunlike`", "من الروم الحالي line يلغي نظام"),
+        ("`creactrole`", "يربط رياكشن في رسالة مع رول"),
+        ("`cremovereactrole`", "يحذف ربط رياكشن رول من رسالة"),
+        ("`caddreaction`", "تفعيل رياكشن تلقائي على الميديا في الروم الحالي أو روم محدد"),
+        ("`cremovereaction`", "ايقاف الرياكشن التلقائي في الروم الحالي أو روم محدد"),
+        ("`creactionlist`", "عرض رومات الرياكشن التلقائي"),
+        ("`caddclearchat`", "حذف الرسائل النصية تلقائيا في روم الميديا"),
+        ("`cremoveclearchat`", "ايقاف الحذف التلقائي في روم"),
+        ("`cclearchatlist`", "عرض رومات الحذف التلقائي"),
+        ("`cclear`", "هذا الامر يساعد على مسح رسائل من الروم"),
+        ("`cclearme`", "يحذف جميع رسائلك التي يستطيع البوت الوصول إليها في السيرفر"),
+        ("`caddwhitelist`", "هذا الامر يساعد على اضافة عضو للوايت ليست"),
+        ("`cremovewhitelist`", "هذا الامر يساعد على ازالة عضو من الوايت ليست"),
+        ("`cviewwhitelist`", "هذا الامر يساعد على استعراض جميع الوايت ليست"),
+        ("`cclearwhitelist`", "هذا الامر يساعد على ازالة جميع الوايت ليست"),
+        ("`cunbanall`", "هذا الامر يساعد على فك الباند عن الجميع"),
+        ("`cunmuteall`", "هذا الامر يساعد على فك الميوت عن الجميع"),
+    ]
+
+    embed.description = "\n\n".join(f"{cmd} - **{desc}**" for cmd, desc in items)
+    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2991/2991108.png")
+    embed.set_footer(text="Night")
+
+    await ctx.reply(embed=embed, mention_author=False)
+
+
+# --- نظام الخط (cline / cunlike) ---
+@bot.command(name="cline")
+@trust_guard()
+async def cline_cmd(ctx, image_url: str | None = None):
+    if not image_url and ctx.message.attachments:
+        image_url = ctx.message.attachments[0].url
+    if not image_url:
+        return await ctx.reply("⚠️ أرفق صورة أو اكتب رابط الصورة: `cline <رابط الصورة>`")
+
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    data.setdefault("lines", {})[str(ctx.channel.id)] = image_url
+    await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply(f"✅ تم تفعيل نظام الخط في {ctx.channel.mention}.")
+
+
+@bot.command(name="cunlike")
+@trust_guard()
+async def cunlike_cmd(ctx):
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    cid = str(ctx.channel.id)
+    if cid in data.get("lines", {}):
+        del data["lines"][cid]
+        await bot.set_cfg(ctx.guild.id, data)
+        await ctx.reply(f"✅ تم إلغاء نظام الخط من {ctx.channel.mention}.")
+    else:
+        await ctx.reply("⚠️ لا يوجد خط مفعل في هذا الروم.")
+
+
+# --- رياكشن رول (creactrole / cremovereactrole) ---
+@bot.command(name="creactrole")
+@trust_guard()
+async def creactrole_cmd(ctx, message_id: int, emoji: str, role: discord.Role):
+    try:
+        msg = await ctx.channel.fetch_message(message_id)
+    except discord.NotFound:
+        return await ctx.reply("❌ لم يتم العثور على الرسالة في هذا الروم.")
+
+    try:
+        await msg.add_reaction(emoji)
+    except discord.HTTPException:
+        return await ctx.reply("❌ تعذر إضافة الرياكشن على الرسالة، تأكد من الإيموجي.")
+
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    mid = str(message_id)
+    data.setdefault("reaction_roles", {}).setdefault(mid, {})[emoji] = role.id
+    await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply(f"✅ تم ربط {emoji} بالرتبة {role.mention} في الرسالة `{message_id}`.")
+
+
+@bot.command(name="cremovereactrole")
+@trust_guard()
+async def cremovereactrole_cmd(ctx, message_id: int, emoji: str):
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    mid = str(message_id)
+    r_roles = data.get("reaction_roles", {})
+    if mid in r_roles and emoji in r_roles[mid]:
+        del r_roles[mid][emoji]
+        if not r_roles[mid]:
+            del r_roles[mid]
+        await bot.set_cfg(ctx.guild.id, data)
+        await ctx.reply(f"✅ تم حذف ربط الرياكشن {emoji} من الرسالة `{message_id}`.")
+    else:
+        await ctx.reply("⚠️ هذا الرياكشن غير مرتبط بأي رتبة في هذه الرسالة.")
+
+
+# --- رياكشن تلقائي على الميديا ---
+@bot.command(name="caddreaction")
+@trust_guard()
+async def caddreaction_cmd(ctx, emoji: str, channel: discord.TextChannel | None = None):
+    target = channel or ctx.channel
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    data.setdefault("auto_reactions", {})[str(target.id)] = emoji
+    await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply(f"✅ تم تفعيل الرياكشن التلقائي {emoji} على الميديا في {target.mention}.")
+
+
+@bot.command(name="cremovereaction")
+@trust_guard()
+async def cremovereaction_cmd(ctx, channel: discord.TextChannel | None = None):
+    target = channel or ctx.channel
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    cid = str(target.id)
+    if cid in data.get("auto_reactions", {}):
+        del data["auto_reactions"][cid]
+        await bot.set_cfg(ctx.guild.id, data)
+        await ctx.reply(f"✅ تم إيقاف الرياكشن التلقائي في {target.mention}.")
+    else:
+        await ctx.reply("⚠️ لا يوجد رياكشن تلقائي مفعل في هذا الروم.")
+
+
+@bot.command(name="creactionlist")
+@trust_guard()
+async def creactionlist_cmd(ctx):
+    data = await bot.cfg(ctx.guild.id)
+    auto_r = data.get("auto_reactions", {})
+    if not auto_r:
+        return await ctx.reply("ℹ️ لا توجد رومات مفعّل فيها الرياكشن التلقائي حالياً.")
+    lines = []
+    for cid, emoji in auto_r.items():
+        ch = ctx.guild.get_channel(int(cid))
+        lines.append(f"• {ch.mention if ch else f'ID: {cid}'} — {emoji}")
+    await ctx.reply("**رومات الرياكشن التلقائي:**\n" + "\n".join(lines), mention_author=False)
+
+
+# --- حذف الرسائل النصية تلقائياً في رومات الميديا ---
+@bot.command(name="caddclearchat")
+@trust_guard()
+async def caddclearchat_cmd(ctx, channel: discord.TextChannel | None = None):
+    target = channel or ctx.channel
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    auto_c = data.setdefault("auto_clear", [])
+    if target.id not in auto_c:
+        auto_c.append(target.id)
+        await bot.set_cfg(ctx.guild.id, data)
+        await ctx.reply(f"✅ تم تفعيل حذف الرسائل النصية تلقائياً في {target.mention}.")
+    else:
+        await ctx.reply("⚠️ الحذف التلقائي مفعل بالفعل في هذا الروم.")
+
+
+@bot.command(name="cremoveclearchat")
+@trust_guard()
+async def cremoveclearchat_cmd(ctx, channel: discord.TextChannel | None = None):
+    target = channel or ctx.channel
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    auto_c = data.setdefault("auto_clear", [])
+    if target.id in auto_c:
+        auto_c.remove(target.id)
+        await bot.set_cfg(ctx.guild.id, data)
+        await ctx.reply(f"✅ تم إيقاف الحذف التلقائي في {target.mention}.")
+    else:
+        await ctx.reply("⚠️ الحذف التلقائي غير مفعل في هذا الروم.")
+
+
+@bot.command(name="cclearchatlist")
+@trust_guard()
+async def cclearchatlist_cmd(ctx):
+    data = await bot.cfg(ctx.guild.id)
+    auto_c = data.get("auto_clear", [])
+    if not auto_c:
+        return await ctx.reply("ℹ️ لا توجد رومات مفعّل فيها الحذف التلقائي حالياً.")
+    lines = []
+    for cid in auto_c:
+        ch = ctx.guild.get_channel(cid)
+        lines.append(f"• {ch.mention if ch else f'ID: {cid}'}")
+    await ctx.reply("**رومات الحذف التلقائي:**\n" + "\n".join(lines), mention_author=False)
+
+
+# --- مسح الرسائل (cclear / cclearme) ---
+@bot.command(name="cclear")
+@trust_guard()
+async def cclear_cmd(ctx, amount: int = 10):
+    if amount < 1 or amount > 100:
+        return await ctx.reply("⚠️ حدد رقماً بين 1 و 100.")
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    deleted = await ctx.channel.purge(limit=amount)
+    await ctx.send(f"🗑️ تم مسح **{len(deleted)}** رسالة.", delete_after=4)
+
+
+@bot.command(name="cclearme")
+async def cclearme_cmd(ctx, limit: int = 200):
+    status = await ctx.reply("⏳ جاري حذف رسائلك التي يستطيع البوت الوصول إليها...", mention_author=False)
+    deleted_count = 0
+    for channel in ctx.guild.text_channels:
+        try:
+            async for m in channel.history(limit=limit):
+                if m.author.id == ctx.author.id and m.id != status.id:
+                    try:
+                        await m.delete()
+                        deleted_count += 1
+                    except (discord.Forbidden, discord.NotFound):
+                        pass
+        except discord.Forbidden:
+            continue
+    await status.edit(content=f"✅ تم حذف **{deleted_count}** من رسائلك.")
+
+
+# --- الوايت لست (caddwhitelist / cremovewhitelist / cviewwhitelist / cclearwhitelist) ---
+@bot.command(name="caddwhitelist")
+@trust_guard()
+async def caddwhitelist_cmd(ctx, target: str):
+    uid = _extract_user_id(target)
+    if uid is None:
+        return await ctx.reply("❌ منشن العضو أو اكتب آيديه بشكل صحيح.")
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    if uid not in data["trusted_users"]:
+        data["trusted_users"].append(uid)
+        await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply(f"✅ تمت إضافة <@{uid}> (`{uid}`) إلى الوايت ليست.")
+
+
+@bot.command(name="cremovewhitelist")
+@trust_guard()
+async def cremovewhitelist_cmd(ctx, target: str):
+    uid = _extract_user_id(target)
+    if uid is None:
+        return await ctx.reply("❌ منشن العضو أو اكتب آيديه بشكل صحيح.")
+    if uid in PERMANENT_WHITELIST_USERS:
+        return await ctx.reply("⚠️ هذا العضو ضمن الوايت ليست الدائمة.")
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    if uid in data["trusted_users"]:
+        data["trusted_users"].remove(uid)
+        await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply(f"✅ تمت إزالة <@{uid}> (`{uid}`) من الوايت ليست.")
+
+
+@bot.command(name="cviewwhitelist")
+@trust_guard()
+async def cviewwhitelist_cmd(ctx):
+    data = await bot.cfg(ctx.guild.id)
+    users = data.get("trusted_users", [])
+    if not users:
+        return await ctx.reply("ℹ️ الوايت ليست فارغة حالياً.")
+    lines = [f"• <@{uid}> (`{uid}`)" for uid in users]
+    await ctx.reply("**قائمة الوايت ليست:**\n" + "\n".join(lines), mention_author=False)
+
+
+@bot.command(name="cclearwhitelist")
+@trust_guard()
+async def cclearwhitelist_cmd(ctx):
+    data = await bot.cfg(ctx.guild.id, force_reload=True)
+    data["trusted_users"] = list(PERMANENT_WHITELIST_USERS)
+    await bot.set_cfg(ctx.guild.id, data)
+    await ctx.reply("✅ تم تنظيف الوايت ليست مع الإبقاء على الوايت ليست الدائمة.")
+
+
+# --- فك الباند والميوت عن الجميع ---
+@bot.command(name="cunbanall")
+@trust_guard()
+async def cunbanall_cmd(ctx):
+    status = await ctx.reply("⏳ جاري فك الباند عن الجميع...", mention_author=False)
+    unbanned = 0
+    async for ban_entry in ctx.guild.bans():
+        try:
+            await ctx.guild.unban(ban_entry.user, reason=f"[Fox Guard] cunbanall by {ctx.author}")
+            unbanned += 1
+        except discord.HTTPException:
+            pass
+    await status.edit(content=f"✅ تم فك الباند عن **{unbanned}** عضو.")
+
+
+@bot.command(name="cunmuteall")
+@trust_guard()
+async def cunmuteall_cmd(ctx):
+    status = await ctx.reply("⏳ جاري فك الميوت عن الجميع...", mention_author=False)
+    unmuted = 0
+    for member in ctx.guild.members:
+        if member.is_timed_out():
+            try:
+                await member.timeout(None, reason=f"[Fox Guard] cunmuteall by {ctx.author}")
+                unmuted += 1
+            except discord.Forbidden:
+                pass
+    await status.edit(content=f"✅ تم فك الميوت عن **{unmuted}** عضو.")
+
+
+# ==========================================
+# 9. التشغيل
+# ==========================================
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
