@@ -530,6 +530,8 @@ def build_chelp_embed() -> discord.Embed:
     )
 
     items = [
+        ("`bc`", "برودكاست خاص لجميع أعضاء السيرفر"),
+        ("`bcadmin`", "برودكاست خاص للإدارة فقط"),
         ("`cline`", "ترسل بعد كل رسالة في الروم line يحدد صورة"),
         ("`cunlike`", "من الروم الحالي line يلغي نظام"),
         ("`creactrole`", "يربط رياكشن في رسالة مع رول"),
@@ -559,6 +561,7 @@ class OtherCommandsSelect(discord.ui.Select):
     def __init__(self):
         options = [
             discord.SelectOption(label="أوامر أخرى", value="all_other", description="عرض جميع أوامر القائمة الإضافية"),
+            discord.SelectOption(label="البرودكاست (bc / bcadmin)", value="bc_sys", description="bc <رسالة> | bcadmin <رسالة>"),
             discord.SelectOption(label="نظام الخط (cline / cunlike)", value="line_sys", description="cline <رابط/صورة> | cunlike"),
             discord.SelectOption(label="الرياكشن رول", value="react_role", description="creactrole <msg_id> <emoji> <@role>"),
             discord.SelectOption(label="رياكشن الميديا التلقائي", value="auto_react", description="caddreaction <emoji> [#channel]"),
@@ -574,6 +577,11 @@ class OtherCommandsSelect(discord.ui.Select):
             return
 
         detail_map = {
+            "bc_sys": (
+                "البرودكاست — Broadcast System",
+                "`bc <الرسالة>` — إرسال رسالة في الخاص لجميع الأعضاء مع منشن المستلم\n"
+                "`bcadmin <الرسالة>` — إرسال رسالة في الخاص للإدارة فقط مع منشن المستلم",
+            ),
             "line_sys": (
                 "نظام الخط — Line System",
                 "`cline <رابط أو صورة>` — إرسال الخط بعد كل رسالة في الروم\n"
@@ -626,6 +634,76 @@ class OtherCommandsView(discord.ui.View):
 @bot.command(name="chelp")
 async def chelp_cmd(ctx: commands.Context):
     await ctx.send(embed=build_chelp_embed(), view=OtherCommandsView())
+
+# ==========================================
+# 7. أوامر البرودكاست (للأعضاء وللإدارة)
+# ==========================================
+
+async def _run_dm_broadcast(ctx: commands.Context, members: list[discord.Member], message: str, label: str):
+    if not members:
+        return await ctx.send(f"⚠️ لا يوجد مستهدفون في قائمة ({label}).")
+
+    status = await ctx.send(f"⏳ جاري إرسال البرودكاست إلى **{len(members)}** ({label})...")
+    sent = 0
+    failed = 0
+
+    for idx, member in enumerate(members, start=1):
+        payload = f"{message}\n{member.mention}"
+        try:
+            await member.send(payload)
+            sent += 1
+        except discord.HTTPException:
+            failed += 1
+
+        if idx % 15 == 0 or idx == len(members):
+            try:
+                await status.edit(
+                    content=f"📤 جاري الإرسال ({label})... `{idx}/{len(members)}` | ✅ وصلت: **{sent}** | ❌ مغلق: **{failed}**"
+                )
+            except discord.HTTPException:
+                pass
+
+        await asyncio.sleep(1.0)
+
+    await status.edit(
+        content=f"✅ تم الانتهاء من برودكاست **{label}**!\n• المستهدفون: **{len(members)}**\n• تم الإرسال: **{sent}**\n• تعذر الإرسال (الخاص مقفل): **{failed}**"
+    )
+
+@bot.command(name="bc")
+@commands.cooldown(1, 20, commands.BucketType.guild)
+async def bc_all_cmd(ctx: commands.Context, *, message: str):
+    """برودكاست لجميع أعضاء السيرفر"""
+    if not await is_trusted(ctx.guild, ctx.author) and not ctx.author.guild_permissions.administrator:
+        return
+
+    members = [m for m in ctx.guild.members if not m.bot]
+    await _run_dm_broadcast(ctx, members, message, "جميع الأعضاء")
+
+@bot.command(name="bcadmin")
+@commands.cooldown(1, 20, commands.BucketType.guild)
+async def bc_admin_cmd(ctx: commands.Context, *, message: str):
+    """برودكاست للإدارة فقط"""
+    if not await is_trusted(ctx.guild, ctx.author) and not ctx.author.guild_permissions.administrator:
+        return
+
+    def is_staff(m: discord.Member) -> bool:
+        p = m.guild_permissions
+        return any([
+            p.administrator,
+            p.manage_guild,
+            p.manage_channels,
+            p.manage_roles,
+            p.manage_messages,
+            p.kick_members,
+            p.ban_members,
+        ])
+
+    members = [m for m in ctx.guild.members if not m.bot and is_staff(m)]
+    await _run_dm_broadcast(ctx, members, message, "الإدارة")
+
+# ==========================================
+# 8. معالجة الرسائل
+# ==========================================
 
 @bot.event
 async def on_message(message: discord.Message):
