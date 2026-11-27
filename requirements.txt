@@ -3,3 +3,4 @@ aiosqlite>=0.19.0
 PyNaCl
 yt-dlp
 google-genai
+openai
