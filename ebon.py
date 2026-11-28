@@ -1,3 +1,4 @@
+
 import asyncio
 from collections import defaultdict
 from datetime import timedelta, timezone, datetime
@@ -10,6 +11,7 @@ import aiosqlite
 import discord
 from discord.ext import commands, tasks
 
+
 # ==========================================
 # 1. الإعدادات الأساسية
 # ==========================================
@@ -18,25 +20,21 @@ COMMAND_PREFIX = "!"
 DB_PATH = os.getenv("GUARD_DB_PATH", "fox_guard.db")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# الرياكشن التلقائي
 REACTION_CHANNEL_ID = 1559179188987109527
+
 REACTION_EMOJI_IDS = [
     1564627151246856362,
     1567208015491244233,
     1564620348295614495,
 ]
 
-# الروم الصوتي للثبات 24 ساعة
 VOICE_CHANNEL_ID = 1559179127389691945
 VOICE_CHECK_INTERVAL = 60
 
-# روم لوق محاولات التخريب (لوق-تخريب)
 NUKE_LOG_CHANNEL_ID = 1573623918839992370
 
-# آيدي الأب
 OWNER_FATHER_ID = 292784680330330112
 
-# قائمة الوايت ليست الدائمة (تُدمج تلقائياً في قاعدة البيانات)
 PERMANENT_WHITELIST_USERS = [
     277573839528001556,
     1450191311633252464,
@@ -47,6 +45,18 @@ PERMANENT_WHITELIST_USERS = [
 ]
 
 intents = discord.Intents.all()
+
+GAMES = {
+    "Rob Run": "🏃",
+    "Minecraft": "⛏️",
+    "Roblox": "🕹️",
+    "Fortnite": "🎮",
+    "Rocket League": "⚽",
+    "Call of Duty": "🎯",
+    "Apex Legends": "🏆"
+}
+
+GAME_LOCKS = defaultdict(asyncio.Lock)
 
 DEFAULT_CFG = {
     "lang": "ar",
@@ -59,6 +69,7 @@ DEFAULT_CFG = {
     "spam_msgs": 5,
     "spam_window": 4,
     "timeout_minutes": 30,
+
     "modules": {
         "anti_nuke": True,
         "anti_raid": True,
@@ -69,37 +80,49 @@ DEFAULT_CFG = {
         "anti_spam": True,
         "anti_links": True,
     },
+
     "trusted_users": list(PERMANENT_WHITELIST_USERS),
     "trusted_bots": [],
     "protected_roles": [],
     "ignored_channels": [],
-    "lines": {},           # {channel_id_str: image_url}
-    "reaction_roles": {},  # {message_id_str: {emoji_str: role_id}}
-    "auto_reactions": {},  # {channel_id_str: emoji_str}
-    "auto_clear": [],      # [channel_id_int, ...]
+    "lines": {},
+    "reaction_roles": {},
+    "auto_reactions": {},
+    "auto_clear": [],
 }
 
+
 # ==========================================
-# 2. قاعدة البيانات (خفيفة وسريعة)
+# 2. قاعدة البيانات
 # ==========================================
 
 class GuardDB:
-    def __init__(self, path: str):
+
+    def __init__(self, path):
         self.path = path
-        self.conn: aiosqlite.Connection | None = None
+        self.conn = None
         self._lock = asyncio.Lock()
 
     async def init(self):
         async with self._lock:
+
             self.conn = await aiosqlite.connect(self.path)
-            await self.conn.execute("PRAGMA journal_mode=WAL;")
-            await self.conn.execute("PRAGMA synchronous=NORMAL;")
+
+            await self.conn.execute(
+                "PRAGMA journal_mode=WAL;"
+            )
+
+            await self.conn.execute(
+                "PRAGMA synchronous=NORMAL;"
+            )
+
             await self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS configs (
                     guild_id INTEGER PRIMARY KEY,
                     data TEXT NOT NULL
                 )
             """)
+
             await self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS backups (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +131,7 @@ class GuardDB:
                     snapshot TEXT NOT NULL
                 )
             """)
+
             await self.conn.commit()
 
     async def close(self):
@@ -116,17 +140,30 @@ class GuardDB:
                 await self.conn.close()
                 self.conn = None
 
-    async def get_cfg(self, guild_id: int) -> dict:
+    async def get_cfg(self, guild_id):
+
         async with self._lock:
-            async with self.conn.execute("SELECT data FROM configs WHERE guild_id = ?", (guild_id,)) as cur:
+            async with self.conn.execute(
+                "SELECT data FROM configs WHERE guild_id = ?",
+                (guild_id,)
+            ) as cur:
                 row = await cur.fetchone()
 
         cfg = json.loads(json.dumps(DEFAULT_CFG))
+
         if row:
             try:
                 loaded = json.loads(row[0])
-                cfg.update({k: v for k, v in loaded.items() if k != "modules"})
-                cfg["modules"].update(loaded.get("modules", {}))
+
+                cfg.update({
+                    k: v for k, v in loaded.items()
+                    if k != "modules"
+                })
+
+                cfg["modules"].update(
+                    loaded.get("modules", {})
+                )
+
             except json.JSONDecodeError:
                 pass
 
@@ -135,683 +172,2038 @@ class GuardDB:
                 cfg["trusted_users"].append(uid)
 
         await self.save_cfg(guild_id, cfg)
+
         return cfg
 
-    async def save_cfg(self, guild_id: int, cfg: dict):
-        payload = json.dumps(cfg)
+    async def save_cfg(self, guild_id, cfg):
+
         async with self._lock:
+
             await self.conn.execute(
-                "INSERT OR REPLACE INTO configs (guild_id, data) VALUES (?, ?)",
-                (guild_id, payload),
+                "INSERT OR REPLACE INTO configs "
+                "(guild_id, data) VALUES (?, ?)",
+                (guild_id, json.dumps(cfg))
             )
+
             await self.conn.commit()
 
+
 # ==========================================
-# 3. محرك الحماية والذاكرة المؤقتة
+# 3. نظام اختيار رولات الألعاب
+# ==========================================
+
+def safe_game_role(guild, role):
+
+    return (
+        guild.me is not None
+        and role != guild.default_role
+        and not role.managed
+        and role < guild.me.top_role
+        and role.permissions.value == 0
+        and not any(
+            channel.overwrites_for(role).pair()[0].value
+            for channel in guild.channels
+        )
+    )
+
+
+class EbonGameSelect(discord.ui.Select):
+
+    def __init__(self):
+
+        options = [
+            discord.SelectOption(
+                label=game,
+                value=game,
+                emoji=emoji
+            )
+            for game, emoji in GAMES.items()
+        ]
+
+        super().__init__(
+            placeholder="اختار لعبتك",
+            custom_id="ebon_games_select_v1",
+            min_values=0,
+            max_values=len(options),
+            options=options
+        )
+
+    async def callback(
+        self,
+        interaction: discord.Interaction
+    ):
+
+        await interaction.response.defer(
+            ephemeral=True
+        )
+
+        guild = interaction.guild
+
+        if guild is None:
+            return await interaction.followup.send(
+                "هذا النظام يعمل داخل السيرفر فقط.",
+                ephemeral=True
+            )
+
+        selected = set(self.values)
+
+        async with GAME_LOCKS[
+            (guild.id, interaction.user.id)
+        ]:
+
+            try:
+
+                member = await guild.fetch_member(
+                    interaction.user.id
+                )
+
+                added = []
+                removed = []
+                unavailable = []
+
+                for game in GAMES:
+
+                    matches = [
+                        role for role in guild.roles
+                        if role.name == game
+                    ]
+
+                    if len(matches) != 1:
+
+                        if game in selected:
+                            unavailable.append(game)
+
+                        continue
+
+                    role = matches[0]
+
+                    if not safe_game_role(guild, role):
+
+                        if game in selected:
+                            unavailable.append(game)
+
+                        continue
+
+                    if game in selected:
+
+                        if role not in member.roles:
+
+                            await member.add_roles(
+                                role,
+                                reason="EBON Game Roles"
+                            )
+
+                        added.append(game)
+
+                    elif role in member.roles:
+
+                        await member.remove_roles(
+                            role,
+                            reason="EBON Game Roles"
+                        )
+
+                        removed.append(game)
+
+                result = "**تم تحديث رتب ألعابك 🎮**\n"
+
+                if added:
+                    result += (
+                        "\n✅ ألعابك المختارة:\n"
+                        + "\n".join(
+                            f"{GAMES[g]} {g}"
+                            for g in added
+                        )
+                    )
+
+                if removed:
+                    result += (
+                        "\n\n🗑️ الرتب التي تمت إزالتها:\n"
+                        + "\n".join(removed)
+                    )
+
+                if unavailable:
+                    result += (
+                        "\n\n⚠️ رتب غير متاحة:\n"
+                        + "\n".join(unavailable)
+                    )
+
+                if not added and not unavailable:
+                    result += "\nلا توجد ألعاب مختارة."
+
+                await interaction.followup.send(
+                    result,
+                    ephemeral=True
+                )
+
+            except discord.Forbidden:
+
+                await interaction.followup.send(
+                    "❌ تأكد من صلاحيات البوت وترتيب الرتب.",
+                    ephemeral=True
+                )
+
+            except discord.HTTPException:
+
+                await interaction.followup.send(
+                    "❌ تعذر تحديث الرتب، حاول مرة أخرى.",
+                    ephemeral=True
+                )
+
+
+class EbonGameView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(EbonGameSelect())
+
+
+# ==========================================
+# 4. محرك البوت
 # ==========================================
 
 class FoxGuardBot(commands.Bot):
+
     def __init__(self):
-        super().__init__(command_prefix=COMMAND_PREFIX, intents=intents)
+
+        super().__init__(
+            command_prefix=COMMAND_PREFIX,
+            intents=intents
+        )
+
         self.db = GuardDB(DB_PATH)
-        self.cfg_cache: dict[int, tuple[float, dict]] = {}
-        self.nuke_hits: dict[tuple, list[float]] = defaultdict(list)
-        self.joins: dict[int, list[float]] = defaultdict(list)
-        self.spam: dict[tuple, list[float]] = defaultdict(list)
-        self.recent_punished: set[tuple] = set()
-        self.actor_locks: dict[tuple, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.cfg_cache = {}
+        self.nuke_hits = defaultdict(list)
+        self.joins = defaultdict(list)
+        self.spam = defaultdict(list)
+        self.recent_punished = set()
+        self.actor_locks = defaultdict(asyncio.Lock)
         self.voice_lock = asyncio.Lock()
 
     async def setup_hook(self):
+
         await self.db.init()
+
         self.cleanup_task.start()
         self.keep_voice_alive_task.start()
 
+        # استمرار قائمة الألعاب بعد إعادة التشغيل
+        self.add_view(EbonGameView())
+
     async def close(self):
+
         self.cleanup_task.cancel()
         self.keep_voice_alive_task.cancel()
+
         await self.db.close()
         await super().close()
 
-    async def cfg(self, guild_id: int, force_reload: bool = False) -> dict:
+    async def cfg(self, guild_id, force_reload=False):
+
         now = time.time()
         cached = self.cfg_cache.get(guild_id)
-        if not force_reload and cached and (now - cached[0]) < 3.0:
+
+        if (
+            not force_reload
+            and cached
+            and now - cached[0] < 3.0
+        ):
             return cached[1]
+
         data = await self.db.get_cfg(guild_id)
+
         self.cfg_cache[guild_id] = (now, data)
+
         return data
 
-    async def set_cfg(self, guild_id: int, data: dict):
+    async def set_cfg(self, guild_id, data):
+
         for uid in PERMANENT_WHITELIST_USERS:
+
             if uid not in data["trusted_users"]:
                 data["trusted_users"].append(uid)
+
         await self.db.save_cfg(guild_id, data)
-        self.cfg_cache[guild_id] = (time.time(), data)
+
+        self.cfg_cache[guild_id] = (
+            time.time(), data
+        )
 
     @tasks.loop(minutes=5)
     async def cleanup_task(self):
+
         now = time.time()
-        for k in list(self.nuke_hits.keys()):
-            self.nuke_hits[k] = [t for t in self.nuke_hits[k] if now - t < 30]
-            if not self.nuke_hits[k]:
-                del self.nuke_hits[k]
-        for gid in list(self.joins.keys()):
-            self.joins[gid] = [t for t in self.joins[gid] if now - t < 30]
-            if not self.joins[gid]:
-                del self.joins[gid]
-        for k in list(self.spam.keys()):
-            self.spam[k] = [t for t in self.spam[k] if now - t < 15]
-            if not self.spam[k]:
-                del self.spam[k]
+
+        for store, window in [
+            (self.nuke_hits, 30),
+            (self.joins, 30),
+            (self.spam, 15)
+        ]:
+
+            for key in list(store.keys()):
+
+                store[key] = [
+                    t for t in store[key]
+                    if now - t < window
+                ]
+
+                if not store[key]:
+                    del store[key]
 
     @tasks.loop(seconds=VOICE_CHECK_INTERVAL)
     async def keep_voice_alive_task(self):
+
         await self.wait_until_ready()
         await ensure_voice_channel()
 
+
 bot = FoxGuardBot()
 
+
 # ==========================================
-# 4. أدوات التنفيذ السريع واللوق
+# 5. أدوات الحماية واللوق
 # ==========================================
 
-def get_reaction_emojis(guild: discord.Guild):
-    emojis = []
-    for eid in REACTION_EMOJI_IDS:
-        em = guild.get_emoji(eid)
-        emojis.append(em if em is not None else discord.PartialEmoji(name="emoji", id=eid))
-    return emojis
+async def is_trusted(guild, user):
 
-async def is_trusted(guild: discord.Guild, user: discord.abc.User | None) -> bool:
     if not user:
         return False
+
     if (
         user.id == guild.owner_id
         or (bot.user and user.id == bot.user.id)
-        or (OWNER_FATHER_ID and user.id == OWNER_FATHER_ID)
+        or user.id == OWNER_FATHER_ID
         or user.id in PERMANENT_WHITELIST_USERS
     ):
         return True
-    data = await bot.cfg(guild.id)
-    return user.id in data["trusted_users"] or user.id in data["trusted_bots"]
 
-async def diag_log(guild: discord.Guild, text: str):
-    """لوق محاولات التخريب والأحداث الأمنية"""
-    ch = None
-    if NUKE_LOG_CHANNEL_ID:
-        ch = bot.get_channel(NUKE_LOG_CHANNEL_ID) or guild.get_channel(NUKE_LOG_CHANNEL_ID)
-    if not isinstance(ch, discord.TextChannel):
+    data = await bot.cfg(guild.id)
+
+    return (
+        user.id in data["trusted_users"]
+        or user.id in data["trusted_bots"]
+    )
+
+
+async def diag_log(guild, text):
+
+    channel = guild.get_channel(
+        NUKE_LOG_CHANNEL_ID
+    )
+
+    if not isinstance(channel, discord.TextChannel):
+
         data = await bot.cfg(guild.id)
-        ch = guild.get_channel(data["log_channel_id"]) if data["log_channel_id"] else discord.utils.get(guild.text_channels, name="logs")
-    if isinstance(ch, discord.TextChannel):
+
+        channel = (
+            guild.get_channel(data["log_channel_id"])
+            or discord.utils.get(
+                guild.text_channels,
+                name="logs"
+            )
+        )
+
+    if isinstance(channel, discord.TextChannel):
+
         try:
-            await ch.send(f"`[{datetime.now(timezone.utc).strftime('%H:%M:%S')}]` {text[:1800]}")
+
+            timestamp = datetime.now(
+                timezone.utc
+            ).strftime("%H:%M:%S")
+
+            await channel.send(
+                f"`[{timestamp}]` {text[:1800]}",
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+
         except discord.HTTPException:
             pass
 
+
 async def ensure_voice_channel():
-    """دخول الروم الصوتي المحدد والبقاء فيه 24 ساعة مع إعادة الاتصال تلقائياً"""
-    if not VOICE_CHANNEL_ID:
-        return
+
     channel = bot.get_channel(VOICE_CHANNEL_ID)
+
     if not isinstance(channel, discord.VoiceChannel):
         return
 
-    guild = channel.guild
     async with bot.voice_lock:
-        vc = guild.voice_client
+
+        vc = channel.guild.voice_client
+
         try:
+
             if vc and vc.is_connected():
+
                 if vc.channel != channel:
                     await vc.move_to(channel)
+
                 return
 
-            await channel.connect(reconnect=True, self_deaf=True)
-        except Exception as e:
-            await diag_log(guild, f"VOICE ERROR | ch={channel.id} | err={e}")
+            await channel.connect(
+                reconnect=True,
+                self_deaf=True
+            )
 
-async def get_actor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int | None = None, window: float = 5.0):
-    if not guild.me or not guild.me.guild_permissions.view_audit_log:
+        except Exception as e:
+
+            await diag_log(
+                channel.guild,
+                f"VOICE ERROR | {e}"
+            )
+
+
+async def get_actor(
+    guild,
+    action,
+    target_id=None,
+    window=5.0
+):
+
+    if (
+        not guild.me
+        or not guild.me.guild_permissions.view_audit_log
+    ):
         return None
+
     try:
-        async for entry in guild.audit_logs(limit=4, action=action):
-            if (discord.utils.utcnow() - entry.created_at).total_seconds() <= window:
-                if target_id is None or getattr(entry.target, "id", None) == target_id:
+
+        async for entry in guild.audit_logs(
+            limit=4,
+            action=action
+        ):
+
+            age = (
+                discord.utils.utcnow()
+                - entry.created_at
+            ).total_seconds()
+
+            if age <= window:
+
+                if (
+                    target_id is None
+                    or getattr(
+                        entry.target, "id", None
+                    ) == target_id
+                ):
+
                     return entry.user
-    except (discord.Forbidden, discord.HTTPException):
-        return None
+
+    except discord.HTTPException:
+        pass
+
     return None
 
-async def strip_roles_only(guild: discord.Guild, member: discord.Member, reason: str, timeout_min: int = 30):
-    """سحب الرتب فقط بدون طرد أو باند"""
-    if not member or member.bot or member.id == guild.owner_id or not guild.me:
-        return
-    removable = [
-        r for r in member.roles
-        if r != guild.default_role and not r.managed and r.position < guild.me.top_role.position
-    ]
-    if removable:
-        try:
-            await member.remove_roles(*removable, reason=f"[Fox Guard] {reason}")
-        except discord.HTTPException:
-            pass
-    if timeout_min > 0 and member.top_role.position < guild.me.top_role.position:
-        try:
-            await member.timeout(discord.utils.utcnow() + timedelta(minutes=timeout_min), reason=f"[Fox Guard] {reason}")
-        except discord.HTTPException:
-            pass
 
-async def activate_panic(guild: discord.Guild, data: dict, reason: str = "وضع الطوارئ"):
-    """تفعيل وضع الطوارئ (Panic Mode)"""
+async def strip_roles_only(
+    guild,
+    member,
+    reason,
+    timeout_min=30
+):
+
+    if (
+        not member
+        or member.bot
+        or member.id == guild.owner_id
+        or not guild.me
+    ):
+        return
+
+    removable = [
+        role for role in member.roles
+        if role != guild.default_role
+        and not role.managed
+        and role < guild.me.top_role
+    ]
+
+    try:
+
+        if removable:
+
+            await member.remove_roles(
+                *removable,
+                reason=f"[Fox Guard] {reason}"
+            )
+
+        if (
+            timeout_min > 0
+            and member.top_role < guild.me.top_role
+        ):
+
+            await member.timeout(
+                discord.utils.utcnow()
+                + timedelta(minutes=timeout_min),
+                reason=f"[Fox Guard] {reason}"
+            )
+
+    except discord.HTTPException:
+        pass
+
+
+async def activate_panic(guild, data, reason):
+
     if data.get("panic"):
         return
+
     data["panic"] = True
+
     await bot.set_cfg(guild.id, data)
-    await diag_log(guild, f"🚨 تم تفعيل وضع الطوارئ (Panic Mode) في السيرفر: {reason}")
+
+    await diag_log(
+        guild,
+        f"🚨 تم تفعيل حالة الطوارئ: {reason}"
+    )
+
 
 async def enforce_defense(
-    guild: discord.Guild,
-    actor: discord.abc.User | None,
-    module_key: str,
-    reason: str,
-    critical: bool = False,
-    trigger_panic_on_multi: bool = False,
+    guild,
+    actor,
+    module_key,
+    reason,
+    critical=False,
+    trigger_panic_on_multi=False
 ):
+
     if not actor or await is_trusted(guild, actor):
         return False
 
     data = await bot.cfg(guild.id)
-    mods = data["modules"]
-    if not mods.get("anti_nuke", True) or not mods.get(module_key, True):
+
+    modules = data["modules"]
+
+    if (
+        not modules.get("anti_nuke", True)
+        or not modules.get(module_key, True)
+    ):
         return False
 
-    lock = bot.actor_locks[(guild.id, actor.id)]
-    async with lock:
+    async with bot.actor_locks[
+        (guild.id, actor.id)
+    ]:
+
         now = time.time()
-        bucket = (guild.id, actor.id, module_key)
-        bot.nuke_hits[bucket] = [t for t in bot.nuke_hits[bucket] if now - t < 15]
+
+        bucket = (
+            guild.id,
+            actor.id,
+            module_key
+        )
+
+        bot.nuke_hits[bucket] = [
+            t for t in bot.nuke_hits[bucket]
+            if now - t < 15
+        ]
+
         bot.nuke_hits[bucket].append(now)
 
         total_recent = sum(
-            1 for (gid, uid, _), ts_list in bot.nuke_hits.items()
-            if gid == guild.id and uid == actor.id and any(now - x < 10 for x in ts_list)
+            1
+            for (gid, uid, _), timestamps
+            in bot.nuke_hits.items()
+            if gid == guild.id
+            and uid == actor.id
+            and any(now - x < 10 for x in timestamps)
         )
 
-        if not critical and len(bot.nuke_hits[bucket]) < data["nuke_limit"] and total_recent < 3:
+        if (
+            not critical
+            and len(bot.nuke_hits[bucket])
+            < data["nuke_limit"]
+            and total_recent < 3
+        ):
             return False
 
         mark = (guild.id, actor.id)
+
         if mark in bot.recent_punished:
             return True
+
         bot.recent_punished.add(mark)
-        bot.loop.call_later(8, lambda: bot.recent_punished.discard(mark))
+
+        bot.loop.call_later(
+            8,
+            lambda: bot.recent_punished.discard(mark)
+        )
 
         member = guild.get_member(actor.id)
+
         if member:
-            await strip_roles_only(guild, member, reason, data.get("timeout_minutes", 30))
 
-        if trigger_panic_on_multi and total_recent >= 3 and not data["panic"]:
-            await activate_panic(guild, data, reason=f"هجوم متزامن من {actor.id}")
+            await strip_roles_only(
+                guild,
+                member,
+                reason,
+                data.get("timeout_minutes", 30)
+            )
 
-        await diag_log(guild, f"تنبيه أمني: محاولة تخريب | <@{actor.id}> (`{actor.id}`) | {reason}")
+        if (
+            trigger_panic_on_multi
+            and total_recent >= 3
+            and not data["panic"]
+        ):
+
+            await activate_panic(
+                guild,
+                data,
+                f"هجوم متزامن من {actor.id}"
+            )
+
+        await diag_log(
+            guild,
+            f"🚨 محاولة تخريب | {actor.id} | {reason}"
+        )
+
         return True
 
-def _has_dangerous_perms(perms: discord.Permissions) -> bool:
+
+def has_dangerous_perms(perms):
+
     return any([
         perms.administrator,
         perms.manage_guild,
         perms.ban_members,
+        perms.kick_members,
         perms.manage_roles,
         perms.manage_channels,
+        perms.manage_webhooks,
+        perms.moderate_members
     ])
 
+
 # ==========================================
-# 5. أحداث الحماية والبقاء الصوتي
+# 6. أحداث البوت والحماية
 # ==========================================
 
 @bot.event
 async def on_ready():
-    print(f"✅ Fox Guard شغال: {bot.user}")
-    await bot.change_presence(activity=discord.Game(name="انا من صنع العم فوكس"))
+
+    print(f"✅ Fox Guard ONLINE: {bot.user}")
+
+    await bot.change_presence(
+        activity=discord.Game(
+            name="انا من صنع العم فوكس"
+        )
+    )
+
     await asyncio.sleep(3)
     await ensure_voice_channel()
 
+
 @bot.event
 async def on_voice_state_update(member, before, after):
+
     if bot.user and member.id == bot.user.id:
-        if before.channel and after.channel is None:
+
+        if (
+            after.channel is None
+            or after.channel.id != VOICE_CHANNEL_ID
+        ):
+
             await asyncio.sleep(2)
             await ensure_voice_channel()
-        elif after.channel and after.channel.id != VOICE_CHANNEL_ID:
-            await asyncio.sleep(2)
-            await ensure_voice_channel()
+
         return
 
     if before.channel and after.channel is None:
-        actor = await get_actor(member.guild, discord.AuditLogAction.member_disconnect, member.id, window=4.0)
-        await enforce_defense(member.guild, actor, "anti_nuke", "فصل جماعي من الصوت")
+
+        actor = await get_actor(
+            member.guild,
+            discord.AuditLogAction.member_disconnect,
+            member.id,
+            window=4.0
+        )
+
+        await enforce_defense(
+            member.guild,
+            actor,
+            "anti_nuke",
+            "فصل غير مصرح من الصوت"
+        )
+
 
 @bot.event
 async def on_guild_channel_delete(channel):
+
     guild = channel.guild
-    actor = await get_actor(guild, discord.AuditLogAction.channel_delete, channel.id)
-    if await enforce_defense(guild, actor, "anti_channel", "حذف روم بدون وايت ليست", critical=True, trigger_panic_on_multi=True):
+
+    actor = await get_actor(
+        guild,
+        discord.AuditLogAction.channel_delete,
+        channel.id
+    )
+
+    punished = await enforce_defense(
+        guild,
+        actor,
+        "anti_channel",
+        "حذف روم بدون وايت ليست",
+        critical=True,
+        trigger_panic_on_multi=True
+    )
+
+    if punished:
+
         try:
-            await channel.clone(reason="[Fox Guard] استعادة روم محذوف")
+            await channel.clone(
+                reason="[Fox Guard] استعادة روم محذوف"
+            )
+
         except discord.HTTPException:
             pass
+
 
 @bot.event
 async def on_guild_channel_create(channel):
-    actor = await get_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
-    await enforce_defense(channel.guild, actor, "anti_channel", "إنشاء رومات عشوائي/جماعي", trigger_panic_on_multi=True)
+
+    actor = await get_actor(
+        channel.guild,
+        discord.AuditLogAction.channel_create,
+        channel.id
+    )
+
+    await enforce_defense(
+        channel.guild,
+        actor,
+        "anti_channel",
+        "إنشاء رومات بدون وايت ليست",
+        trigger_panic_on_multi=True
+    )
+
 
 @bot.event
 async def on_guild_channel_update(before, after):
-    actor = await get_actor(after.guild, discord.AuditLogAction.channel_update, after.id)
-    await enforce_defense(after.guild, actor, "anti_channel", "تعديل روم بدون وايت ليست")
+
+    actor = await get_actor(
+        after.guild,
+        discord.AuditLogAction.channel_update,
+        after.id
+    )
+
+    await enforce_defense(
+        after.guild,
+        actor,
+        "anti_channel",
+        "تعديل روم بدون وايت ليست"
+    )
+
 
 @bot.event
 async def on_member_update(before, after):
+
     if before.roles == after.roles:
         return
-    added = [r for r in after.roles if r not in before.roles]
-    admin_added = [r for r in added if r.permissions.administrator]
-    if not admin_added:
+
+    added = [
+        role for role in after.roles
+        if role not in before.roles
+    ]
+
+    dangerous = [
+        role for role in added
+        if role.permissions.administrator
+    ]
+
+    if not dangerous:
         return
 
-    actor = await get_actor(after.guild, discord.AuditLogAction.member_role_update, after.id)
-    if actor and not await is_trusted(after.guild, actor):
+    actor = await get_actor(
+        after.guild,
+        discord.AuditLogAction.member_role_update,
+        after.id
+    )
+
+    if actor and not await is_trusted(
+        after.guild, actor
+    ):
+
         try:
-            await after.remove_roles(*admin_added, reason="[Fox Guard] منع إعطاء Administrator بدون وايت ليست")
+
+            await after.remove_roles(
+                *dangerous,
+                reason="[Fox Guard] منع إعطاء إدارة"
+            )
+
         except discord.HTTPException:
             pass
-        await enforce_defense(after.guild, actor, "anti_admin", "إعطاء رتبة Administrator بدون وايت ليست", critical=True, trigger_panic_on_multi=True)
+
+        await enforce_defense(
+            after.guild,
+            actor,
+            "anti_admin",
+            "إعطاء Administrator بدون وايت ليست",
+            critical=True,
+            trigger_panic_on_multi=True
+        )
+
 
 @bot.event
 async def on_guild_role_delete(role):
+
     guild = role.guild
     data = await bot.cfg(guild.id)
-    actor = await get_actor(guild, discord.AuditLogAction.role_delete, role.id)
-    is_crit = role.id in data["protected_roles"] or role.permissions.administrator
-    if await enforce_defense(guild, actor, "anti_role", "حذف رتبة بدون وايت ليست", critical=is_crit, trigger_panic_on_multi=True):
+
+    actor = await get_actor(
+        guild,
+        discord.AuditLogAction.role_delete,
+        role.id
+    )
+
+    critical = (
+        role.id in data["protected_roles"]
+        or role.permissions.administrator
+    )
+
+    punished = await enforce_defense(
+        guild,
+        actor,
+        "anti_role",
+        "حذف رتبة بدون وايت ليست",
+        critical=critical,
+        trigger_panic_on_multi=True
+    )
+
+    if punished:
+
         try:
+
             await guild.create_role(
                 name=role.name,
                 permissions=role.permissions,
                 color=role.color,
                 hoist=role.hoist,
                 mentionable=role.mentionable,
-                reason="[Fox Guard] استعادة رتبة محذوفة",
+                reason="[Fox Guard] استعادة رتبة"
             )
+
         except discord.HTTPException:
             pass
+
 
 @bot.event
 async def on_guild_role_update(before, after):
+
     guild = after.guild
     data = await bot.cfg(guild.id)
-    actor = await get_actor(guild, discord.AuditLogAction.role_update, after.id)
-    escalated = (not _has_dangerous_perms(before.permissions)) and _has_dangerous_perms(after.permissions)
-    if escalated and actor and not await is_trusted(guild, actor):
+
+    actor = await get_actor(
+        guild,
+        discord.AuditLogAction.role_update,
+        after.id
+    )
+
+    escalated = (
+        not has_dangerous_perms(before.permissions)
+        and has_dangerous_perms(after.permissions)
+    )
+
+    if (
+        escalated
+        and actor
+        and not await is_trusted(guild, actor)
+    ):
+
         try:
-            await after.edit(permissions=before.permissions, reason="[Fox Guard] منع تصعيد صلاحيات رتبة")
+
+            await after.edit(
+                permissions=before.permissions,
+                reason="[Fox Guard] منع تصعيد الصلاحيات"
+            )
+
         except discord.HTTPException:
             pass
-        await enforce_defense(guild, actor, "anti_admin", "تصعيد صلاحيات خطيرة لرتبة", critical=True, trigger_panic_on_multi=True)
+
+        await enforce_defense(
+            guild,
+            actor,
+            "anti_admin",
+            "تصعيد صلاحيات رتبة",
+            critical=True
+        )
+
     elif after.id in data["protected_roles"]:
-        await enforce_defense(guild, actor, "anti_role", "تعديل رتبة محمية", critical=True)
+
+        await enforce_defense(
+            guild,
+            actor,
+            "anti_role",
+            "تعديل رتبة محمية",
+            critical=True
+        )
+
 
 @bot.event
 async def on_member_ban(guild, user):
-    actor = await get_actor(guild, discord.AuditLogAction.ban, user.id)
-    await enforce_defense(guild, actor, "anti_admin", "محاولة حظر بدون وايت ليست", critical=True, trigger_panic_on_multi=True)
+
+    actor = await get_actor(
+        guild,
+        discord.AuditLogAction.ban,
+        user.id
+    )
+
+    await enforce_defense(
+        guild,
+        actor,
+        "anti_admin",
+        "حظر بدون وايت ليست",
+        critical=True
+    )
+
 
 @bot.event
 async def on_member_remove(member):
-    actor = await get_actor(member.guild, discord.AuditLogAction.kick, member.id, window=4.0)
-    if actor:
-        await enforce_defense(member.guild, actor, "anti_admin", "محاولة طرد بدون وايت ليست", critical=True, trigger_panic_on_multi=True)
+
+    actor = await get_actor(
+        member.guild,
+        discord.AuditLogAction.kick,
+        member.id,
+        window=4.0
+    )
+
+    await enforce_defense(
+        member.guild,
+        actor,
+        "anti_admin",
+        "طرد بدون وايت ليست",
+        critical=True
+    )
+
 
 @bot.event
 async def on_webhooks_update(channel):
+
     guild = channel.guild
-    actor = await get_actor(guild, discord.AuditLogAction.webhook_create)
+
+    actor = await get_actor(
+        guild,
+        discord.AuditLogAction.webhook_create
+    )
+
     if actor and not await is_trusted(guild, actor):
+
         try:
-            for wh in await channel.webhooks():
-                if wh.user and wh.user.id == actor.id:
-                    await wh.delete(reason="[Fox Guard] حذف ويب هوك غير مصرح")
+
+            for webhook in await channel.webhooks():
+
+                if webhook.user and webhook.user.id == actor.id:
+
+                    await webhook.delete(
+                        reason="Fox Guard"
+                    )
+
         except discord.HTTPException:
             pass
-        await enforce_defense(guild, actor, "anti_nuke", "إنشاء ويب هوك غير مصرح", critical=True)
+
+        await enforce_defense(
+            guild,
+            actor,
+            "anti_nuke",
+            "إنشاء Webhook غير مصرح",
+            critical=True
+        )
+
 
 @bot.event
 async def on_member_join(member):
+
     guild = member.guild
     data = await bot.cfg(guild.id)
 
     if member.bot:
+
         if member.id not in data["trusted_bots"]:
-            actor = await get_actor(guild, discord.AuditLogAction.bot_add, member.id)
-            if actor and not await is_trusted(guild, actor):
-                await enforce_defense(guild, actor, "anti_bot", f"إضافة بوت غير مصرح ({member.name})", critical=True)
+
+            actor = await get_actor(
+                guild,
+                discord.AuditLogAction.bot_add,
+                member.id
+            )
+
+            await enforce_defense(
+                guild,
+                actor,
+                "anti_bot",
+                f"إضافة بوت غير مصرح: {member.name}",
+                critical=True
+            )
+
         return
 
     if data["modules"].get("anti_raid", True):
+
         now = time.time()
-        bot.joins[guild.id] = [t for t in bot.joins[guild.id] if now - t < data["raid_window"]]
+
+        bot.joins[guild.id] = [
+            t for t in bot.joins[guild.id]
+            if now - t < data["raid_window"]
+        ]
+
         bot.joins[guild.id].append(now)
-        if len(bot.joins[guild.id]) >= data["raid_joins"] and not data["panic"]:
-            await activate_panic(guild, data, reason="دخول جماعي سريع (Anti-Raid)")
+
+        if (
+            len(bot.joins[guild.id])
+            >= data["raid_joins"]
+            and not data["panic"]
+        ):
+
+            await activate_panic(
+                guild,
+                data,
+                "دخول جماعي سريع"
+            )
+
 
 # ==========================================
-# 6. الرياكشن التلقائي + Anti-Spam + Anti-Link + الإضافات
+# 7. أمر اختار لعبتك
 # ==========================================
 
-LINK_REGEX = re.compile(
-    r"(https?://|www\.|discord\.gg/|discord\.com/invite/|discordapp\.com/invite/)",
-    re.IGNORECASE,
-)
+@bot.command(name="games")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def games_cmd(ctx):
 
-MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".webm")
-
-def _message_has_media(message: discord.Message) -> bool:
-    if message.attachments:
-        return True
-    lowered = message.content.lower()
-    return any(ext in lowered for ext in MEDIA_EXTS)
-
-def build_chelp_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="أوامر أخرى — Commands List",
-        color=discord.Color.from_rgb(43, 45, 49),
+        title="اختار لعبتك",
+        description=(
+            "**حياك الله في مجتمع EBON**\n\n"
+            "اختر الألعاب اللي تلعبها من القائمة "
+            "بالأسفل للحصول على رتبها والتجمع "
+            "مع اللاعبين.\n\n"
+            "**يمكنك اختيار أكثر من لعبة.**"
+        ),
+        color=0x4263A8
     )
 
-    items = [
-        ("`bc`", "برودكاست خاص لجميع أعضاء السيرفر"),
-        ("`bcadmin`", "برودكاست خاص للإدارة فقط"),
-        ("`cline`", "ترسل بعد كل رسالة في الروم line يحدد صورة"),
-        ("`cunlike`", "من الروم الحالي line يلغي نظام"),
-        ("`creactrole`", "يربط رياكشن في رسالة مع رول"),
-        ("`cremovereactrole`", "يحذف ربط رياكشن رول من رسالة"),
-        ("`caddreaction`", "تفعيل رياكشن تلقائي على الميديا في الروم الحالي أو روم محدد"),
-        ("`cremovereaction`", "ايقاف الرياكشن التلقائي في الروم الحالي أو روم محدد"),
-        ("`creactionlist`", "عرض رومات الرياكشن التلقائي"),
-        ("`caddclearchat`", "حذف الرسائل النصية تلقائيا في روم الميديا"),
-        ("`cremoveclearchat`", "ايقاف الحذف التلقائي في روم"),
-        ("`cclearchatlist`", "عرض رومات الحذف التلقائي"),
-        ("`cclear`", "هذا الامر يساعد على مسح رسائل من الروم"),
-        ("`cclearme`", "يحذف جميع رسائلك التي يستطيع البوت الوصول إليها في السيرفر"),
-        ("`caddwhitelist`", "هذا الامر يساعد على اضافة عضو للوايت ليست"),
-        ("`cremovewhitelist`", "هذا الامر يساعد على ازالة عضو من الوايت ليست"),
-        ("`cviewwhitelist`", "هذا الامر يساعد على استعراض جميع الوايت ليست"),
-        ("`cclearwhitelist`", "هذا الامر يساعد على ازالة جميع الوايت ليست"),
-        ("`cunbanall`", "هذا الامر يساعد على فك الباند عن الجميع"),
-        ("`cunmuteall`", "هذا الامر يساعد على فك الميوت عن الجميع"),
-    ]
-
-    embed.description = "\n\n".join(f"{cmd} - **{desc}**" for cmd, desc in items)
-    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2991/2991108.png")
-    embed.set_footer(text="Night")
-    return embed
-
-class OtherCommandsSelect(discord.ui.Select):
-    def __init__(self):
-        options = [
-            discord.SelectOption(label="أوامر أخرى", value="all_other", description="عرض جميع أوامر القائمة الإضافية"),
-            discord.SelectOption(label="البرودكاست (bc / bcadmin)", value="bc_sys", description="bc <رسالة> | bcadmin <رسالة>"),
-            discord.SelectOption(label="نظام الخط (cline / cunlike)", value="line_sys", description="cline <رابط/صورة> | cunlike"),
-            discord.SelectOption(label="الرياكشن رول", value="react_role", description="creactrole <msg_id> <emoji> <@role>"),
-            discord.SelectOption(label="رياكشن الميديا التلقائي", value="auto_react", description="caddreaction <emoji> [#channel]"),
-            discord.SelectOption(label="الحذف التلقائي للميديا", value="auto_clear", description="caddclearchat [#channel]"),
-            discord.SelectOption(label="المسح والوايت ليست والحماية", value="mod_wl", description="cclear | cclearme | caddwhitelist | cunbanall | cunmuteall"),
-        ]
-        super().__init__(placeholder="أوامر أخرى", min_values=1, max_values=1, options=options)
-
-    async def callback(self, interaction: discord.Interaction):
-        choice = self.values[0]
-        if choice == "all_other":
-            await interaction.response.edit_message(embed=build_chelp_embed(), view=self.view)
-            return
-
-        detail_map = {
-            "bc_sys": (
-                "البرودكاست — Broadcast System",
-                "`bc <الرسالة>` — إرسال رسالة في الخاص لجميع الأعضاء مع منشن المستلم\n"
-                "`bcadmin <الرسالة>` — إرسال رسالة في الخاص للإدارة فقط مع منشن المستلم",
-            ),
-            "line_sys": (
-                "نظام الخط — Line System",
-                "`cline <رابط أو صورة>` — إرسال الخط بعد كل رسالة في الروم\n"
-                "`cunlike` — إلغاء الخط من الروم الحالي",
-            ),
-            "react_role": (
-                "الرياكشن رول — Reaction Roles",
-                "`creactrole <آيدي الرسالة> <إيموجي> <@رتبة>` — ربط رياكشن برتبة\n"
-                "`cremovereactrole <آيدي الرسالة> <إيموجي>` — إزالة الربط",
-            ),
-            "auto_react": (
-                "الرياكشن التلقائي على الميديا",
-                "`caddreaction <إيموجي> [#روم]` — تفعيل الرياكشن التلقائي\n"
-                "`cremovereaction [#روم]` — إيقاف الرياكشن التلقائي\n"
-                "`creactionlist` — عرض الرومات المفعلة",
-            ),
-            "auto_clear": (
-                "الحذف التلقائي للرسائل النصية",
-                "`caddclearchat [#روم]` — حذف الرسائل غير الميديا تلقائياً\n"
-                "`cremoveclearchat [#روم]` — إيقاف الحذف التلقائي\n"
-                "`cclearchatlist` — عرض الرومات المفعلة",
-            ),
-            "mod_wl": (
-                "المسح، الوايت ليست، وفك الباند والميوت",
-                "`cclear [عدد]` — مسح رسائل من الروم\n"
-                "`cclearme [عدد]` — حذف رسائلك في السيرفر\n"
-                "`caddwhitelist <@عضو/آيدي>` — إضافة للوايت ليست\n"
-                "`cremovewhitelist <@عضو/آيدي>` — إزالة من الوايت ليست\n"
-                "`cviewwhitelist` — عرض الوايت ليست\n"
-                "`cclearwhitelist` — مسح الوايت ليست الإضافية\n"
-                "`cunbanall` — فك الباند عن الجميع\n"
-                "`cunmuteall` — فك الميوت عن الجميع",
-            ),
-        }
-
-        title, desc = detail_map[choice]
-        emb = discord.Embed(
-            title=title,
-            description=desc,
-            color=discord.Color.from_rgb(43, 45, 49),
+    if ctx.guild.icon:
+        embed.set_thumbnail(
+            url=ctx.guild.icon.url
         )
-        emb.set_footer(text="Night")
-        await interaction.response.edit_message(embed=emb, view=self.view)
 
-class OtherCommandsView(discord.ui.View):
-    def __init__(self, timeout: float | None = 180):
-        super().__init__(timeout=timeout)
-        self.add_item(OtherCommandsSelect())
+    embed.set_footer(
+        text="EBON • Gaming Community"
+    )
 
-@bot.command(name="chelp")
-async def chelp_cmd(ctx: commands.Context):
-    await ctx.send(embed=build_chelp_embed(), view=OtherCommandsView())
+    await ctx.send(
+        embed=embed,
+        view=EbonGameView()
+    )
+
+    try:
+        await ctx.message.delete()
+
+    except discord.HTTPException:
+        pass
+
 
 # ==========================================
-# 7. أوامر البرودكاست (للأعضاء وللإدارة)
+# 8. أمر !قول
 # ==========================================
 
-async def _run_dm_broadcast(ctx: commands.Context, members: list[discord.Member], message: str, label: str):
-    if not members:
-        return await ctx.send(f"⚠️ لا يوجد مستهدفون في قائمة ({label}).")
+@bot.command(name="قول", aliases=["say"])
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@commands.cooldown(3, 10, commands.BucketType.user)
+async def say_cmd(
+    ctx,
+    channel: discord.TextChannel,
+    *,
+    message: str
+):
 
-    status = await ctx.send(f"⏳ جاري إرسال البرودكاست إلى **{len(members)}** ({label})...")
-    sent = 0
-    failed = 0
+    if len(message) > 2000:
 
-    for idx, member in enumerate(members, start=1):
-        payload = f"{message}\n{member.mention}"
+        return await ctx.reply(
+            "❌ الرسالة يجب ألا تتجاوز 2000 حرف."
+        )
+
+    if not channel.permissions_for(ctx.author).send_messages:
+
+        return await ctx.reply(
+            "❌ لا تملك صلاحية الإرسال في الروم."
+        )
+
+    try:
+
+        await channel.send(
+            message,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    except discord.Forbidden:
+
+        return await ctx.reply(
+            "❌ البوت لا يملك صلاحية الإرسال بهذا الروم."
+        )
+
+    except discord.HTTPException:
+
+        return await ctx.reply(
+            "❌ تعذر إرسال الرسالة."
+        )
+
+    try:
+
+        await ctx.message.add_reaction("✅")
+
+    except discord.HTTPException:
+        pass
+
+    await diag_log(
+        ctx.guild,
+        f"أمر قول | المستخدم {ctx.author.id} "
+        f"| الروم {channel.id}"
+    )
+
+
+# ==========================================
+# 9. نظام الإعلانات
+# ==========================================
+
+@bot.command(name="bc")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@commands.cooldown(1, 20, commands.BucketType.guild)
+async def bc_cmd(ctx, *, message: str):
+
+    await ctx.send(
+        message,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.command(name="bcadmin")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def bcadmin_cmd(
+    ctx,
+    channel: discord.TextChannel,
+    *,
+    message: str
+):
+
+    if channel.permissions_for(
+        ctx.guild.default_role
+    ).view_channel:
+
+        return await ctx.reply(
+            "❌ اختر روم إدارة خاصاً."
+        )
+
+    await channel.send(
+        message,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+    await ctx.reply("✅ تم إرسال الإعلان.")
+
+
+# ==========================================
+# 10. نظام الخط والرياكشن
+# ==========================================
+
+@bot.command(name="cline")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cline_cmd(ctx, url: str = None):
+
+    if not url and ctx.message.attachments:
+        url = ctx.message.attachments[0].url
+
+    if not url or not url.startswith("https://"):
+
+        return await ctx.reply(
+            "❌ أرسل رابط صورة صالحاً."
+        )
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["lines"][str(ctx.channel.id)] = url
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم تفعيل الخط.")
+
+
+@bot.command(name="cunlike")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cunlike_cmd(ctx):
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["lines"].pop(
+        str(ctx.channel.id), None
+    )
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم إلغاء الخط.")
+
+
+@bot.command(name="caddreaction")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def caddreaction_cmd(
+    ctx,
+    emoji: str,
+    channel: discord.TextChannel = None
+):
+
+    channel = channel or ctx.channel
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["auto_reactions"][
+        str(channel.id)
+    ] = emoji
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply(
+        f"✅ تم تفعيل الرياكشن في {channel.mention}"
+    )
+
+
+@bot.command(name="cremovereaction")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cremovereaction_cmd(
+    ctx,
+    channel: discord.TextChannel = None
+):
+
+    channel = channel or ctx.channel
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["auto_reactions"].pop(
+        str(channel.id), None
+    )
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم إلغاء الرياكشن.")
+
+
+@bot.command(name="creactionlist")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def creactionlist_cmd(ctx):
+
+    data = await bot.cfg(ctx.guild.id)
+
+    result = "\n".join(
+        f"<#{channel}> — {emoji}"
+        for channel, emoji
+        in data["auto_reactions"].items()
+    )
+
+    await ctx.send(
+        result or "لا توجد رومات مفعلة."
+    )
+
+
+# ==========================================
+# 11. نظام حذف الرسائل النصية من الميديا
+# ==========================================
+
+@bot.command(name="caddclearchat")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def caddclearchat_cmd(
+    ctx,
+    channel: discord.TextChannel = None
+):
+
+    channel = channel or ctx.channel
+
+    data = await bot.cfg(ctx.guild.id)
+
+    if channel.id not in data["auto_clear"]:
+        data["auto_clear"].append(channel.id)
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم تفعيل حذف النصوص.")
+
+
+@bot.command(name="cremoveclearchat")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cremoveclearchat_cmd(
+    ctx,
+    channel: discord.TextChannel = None
+):
+
+    channel = channel or ctx.channel
+
+    data = await bot.cfg(ctx.guild.id)
+
+    if channel.id in data["auto_clear"]:
+        data["auto_clear"].remove(channel.id)
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم إيقاف حذف النصوص.")
+
+
+@bot.command(name="cclearchatlist")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cclearchatlist_cmd(ctx):
+
+    data = await bot.cfg(ctx.guild.id)
+
+    result = "\n".join(
+        f"<#{channel_id}>"
+        for channel_id in data["auto_clear"]
+    )
+
+    await ctx.send(
+        result or "لا توجد رومات مفعلة."
+    )
+
+
+# ==========================================
+# 12. أوامر الوايت ليست
+# ==========================================
+
+@bot.command(name="caddwhitelist")
+@commands.guild_only()
+async def add_whitelist_cmd(
+    ctx,
+    member: discord.Member
+):
+
+    if ctx.author.id != ctx.guild.owner_id:
+        return
+
+    data = await bot.cfg(ctx.guild.id)
+
+    if member.id not in data["trusted_users"]:
+        data["trusted_users"].append(member.id)
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply(
+        f"✅ تمت إضافة {member.mention} للوايت ليست."
+    )
+
+
+@bot.command(name="cremovewhitelist")
+@commands.guild_only()
+async def remove_whitelist_cmd(
+    ctx,
+    member: discord.Member
+):
+
+    if ctx.author.id != ctx.guild.owner_id:
+        return
+
+    if member.id in PERMANENT_WHITELIST_USERS:
+
+        return await ctx.reply(
+            "❌ هذه العضوية موجودة في الوايت ليست الدائمة."
+        )
+
+    data = await bot.cfg(ctx.guild.id)
+
+    if member.id in data["trusted_users"]:
+        data["trusted_users"].remove(member.id)
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تمت إزالة العضو.")
+
+
+@bot.command(name="cviewwhitelist")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def view_whitelist_cmd(ctx):
+
+    data = await bot.cfg(ctx.guild.id)
+
+    result = "\n".join(
+        f"<@{uid}> — `{uid}`"
+        for uid in data["trusted_users"]
+    )
+
+    await ctx.send(
+        result[:1900] or "القائمة فارغة.",
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.command(name="cclearwhitelist")
+@commands.guild_only()
+async def clear_whitelist_cmd(ctx):
+
+    if ctx.author.id != ctx.guild.owner_id:
+        return
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["trusted_users"] = list(
+        PERMANENT_WHITELIST_USERS
+    )
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply(
+        "✅ تم مسح الوايت ليست الإضافية."
+    )
+
+
+# ==========================================
+# 13. أوامر الإدارة
+# ==========================================
+
+@bot.command(name="cclear")
+@commands.guild_only()
+@commands.has_permissions(manage_messages=True)
+async def clear_cmd(ctx, amount: int = 10):
+
+    if not 1 <= amount <= 100:
+
+        return await ctx.reply(
+            "❌ اختر عدداً بين 1 و100."
+        )
+
+    deleted = await ctx.channel.purge(
+        limit=amount + 1
+    )
+
+    await ctx.send(
+        f"✅ تم حذف {len(deleted)} رسالة.",
+        delete_after=5
+    )
+
+
+@bot.command(name="cclearme")
+@commands.guild_only()
+async def clearme_cmd(ctx, amount: int = 10):
+
+    if not 1 <= amount <= 100:
+        return
+
+    deleted = await ctx.channel.purge(
+        limit=amount + 1,
+        check=lambda m: m.author.id == ctx.author.id
+    )
+
+    await ctx.send(
+        f"✅ تم حذف {len(deleted)} من رسائلك.",
+        delete_after=5
+    )
+
+
+@bot.command(name="cunbanall")
+@commands.guild_only()
+async def unbanall_cmd(ctx, confirm: str = ""):
+
+    if ctx.author.id != ctx.guild.owner_id:
+        return
+
+    if confirm != "confirm":
+
+        return await ctx.reply(
+            "للتأكيد: !cunbanall confirm"
+        )
+
+    count = 0
+
+    async for entry in ctx.guild.bans():
+
         try:
-            await member.send(payload)
-            sent += 1
-        except discord.HTTPException:
-            failed += 1
 
-        if idx % 15 == 0 or idx == len(members):
+            await ctx.guild.unban(
+                entry.user,
+                reason="Owner requested unban"
+            )
+
+            count += 1
+
+        except discord.HTTPException:
+            pass
+
+    await ctx.send(
+        f"✅ تم فك الحظر عن {count} عضو."
+    )
+
+
+@bot.command(name="cunmuteall")
+@commands.guild_only()
+async def unmuteall_cmd(ctx, confirm: str = ""):
+
+    if ctx.author.id != ctx.guild.owner_id:
+        return
+
+    if confirm != "confirm":
+
+        return await ctx.reply(
+            "للتأكيد: !cunmuteall confirm"
+        )
+
+    count = 0
+
+    for member in ctx.guild.members:
+
+        if member.is_timed_out():
+
             try:
-                await status.edit(
-                    content=f"📤 جاري الإرسال ({label})... `{idx}/{len(members)}` | ✅ وصلت: **{sent}** | ❌ مغلق: **{failed}**"
+
+                await member.timeout(
+                    None,
+                    reason="Owner requested unmute"
                 )
+
+                count += 1
+
             except discord.HTTPException:
                 pass
 
-        await asyncio.sleep(1.0)
-
-    await status.edit(
-        content=f"✅ تم الانتهاء من برودكاست **{label}**!\n• المستهدفون: **{len(members)}**\n• تم الإرسال: **{sent}**\n• تعذر الإرسال (الخاص مقفل): **{failed}**"
+    await ctx.send(
+        f"✅ تم فك التايم أوت عن {count} عضو."
     )
 
-@bot.command(name="bc")
-@commands.cooldown(1, 20, commands.BucketType.guild)
-async def bc_all_cmd(ctx: commands.Context, *, message: str):
-    """برودكاست لجميع أعضاء السيرفر"""
-    if not await is_trusted(ctx.guild, ctx.author) and not ctx.author.guild_permissions.administrator:
-        return
-
-    members = [m for m in ctx.guild.members if not m.bot]
-    await _run_dm_broadcast(ctx, members, message, "جميع الأعضاء")
-
-@bot.command(name="bcadmin")
-@commands.cooldown(1, 20, commands.BucketType.guild)
-async def bc_admin_cmd(ctx: commands.Context, *, message: str):
-    """برودكاست للإدارة فقط"""
-    if not await is_trusted(ctx.guild, ctx.author) and not ctx.author.guild_permissions.administrator:
-        return
-
-    def is_staff(m: discord.Member) -> bool:
-        p = m.guild_permissions
-        return any([
-            p.administrator,
-            p.manage_guild,
-            p.manage_channels,
-            p.manage_roles,
-            p.manage_messages,
-            p.kick_members,
-            p.ban_members,
-        ])
-
-    members = [m for m in ctx.guild.members if not m.bot and is_staff(m)]
-    await _run_dm_broadcast(ctx, members, message, "الإدارة")
 
 # ==========================================
-# 8. معالجة الرسائل
+# 14. نظام الرياكشن رول
 # ==========================================
+
+@bot.command(name="creactrole")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def reactrole_cmd(
+    ctx,
+    message_id: int,
+    emoji: str,
+    role: discord.Role
+):
+
+    if not safe_game_role(ctx.guild, role):
+
+        return await ctx.reply(
+            "❌ يجب اختيار رتبة عادية بلا صلاحيات."
+        )
+
+    try:
+
+        message = await ctx.channel.fetch_message(
+            message_id
+        )
+
+        await message.add_reaction(emoji)
+
+    except discord.HTTPException:
+
+        return await ctx.reply(
+            "❌ تعذر العثور على الرسالة أو إضافة الرياكشن."
+        )
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["reaction_roles"].setdefault(
+        str(message_id), {}
+    )[emoji] = role.id
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم ربط الرياكشن بالرتبة.")
+
+
+@bot.command(name="cremovereactrole")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def remove_reactrole_cmd(
+    ctx,
+    message_id: int,
+    emoji: str
+):
+
+    data = await bot.cfg(ctx.guild.id)
+
+    data["reaction_roles"].get(
+        str(message_id), {}
+    ).pop(emoji, None)
+
+    await bot.set_cfg(ctx.guild.id, data)
+
+    await ctx.reply("✅ تم حذف ربط الرياكشن.")
+
+
+async def handle_reaction_role(payload, add):
+
+    if not payload.guild_id:
+        return
+
+    if bot.user and payload.user_id == bot.user.id:
+        return
+
+    guild = bot.get_guild(payload.guild_id)
+
+    if not guild:
+        return
+
+    data = await bot.cfg(guild.id)
+
+    role_id = data["reaction_roles"].get(
+        str(payload.message_id), {}
+    ).get(str(payload.emoji))
+
+    if not role_id:
+        return
+
+    role = guild.get_role(role_id)
+
+    if not role or not safe_game_role(guild, role):
+        return
+
+    try:
+
+        member = (
+            guild.get_member(payload.user_id)
+            or await guild.fetch_member(payload.user_id)
+        )
+
+        if member.bot:
+            return
+
+        if add:
+            await member.add_roles(role)
+
+        else:
+            await member.remove_roles(role)
+
+    except discord.HTTPException:
+        pass
+
 
 @bot.event
-async def on_message(message: discord.Message):
+async def on_raw_reaction_add(payload):
+
+    await handle_reaction_role(payload, True)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+
+    await handle_reaction_role(payload, False)
+
+
+# ==========================================
+# 15. قائمة الأوامر
+# ==========================================
+
+HELP_COMMANDS = {
+    "gaming": (
+        "نظام الألعاب",
+        "`!games` — إرسال قائمة اختار لعبتك"
+    ),
+
+    "messages": (
+        "نظام الرسائل",
+        "`!قول #الروم الكلام`\n"
+        "`!say #الروم الكلام`\n"
+        "`!bc الكلام`\n"
+        "`!bcadmin #الروم الكلام`"
+    ),
+
+    "media": (
+        "نظام الميديا",
+        "`!cline الرابط`\n"
+        "`!cunlike`\n"
+        "`!caddreaction الإيموجي`\n"
+        "`!cremovereaction`\n"
+        "`!creactionlist`\n"
+        "`!caddclearchat`\n"
+        "`!cremoveclearchat`\n"
+        "`!cclearchatlist`"
+    ),
+
+    "roles": (
+        "نظام الرياكشن رول",
+        "`!creactrole ID Emoji @Role`\n"
+        "`!cremovereactrole ID Emoji`"
+    ),
+
+    "whitelist": (
+        "نظام الوايت ليست",
+        "`!caddwhitelist @Member`\n"
+        "`!cremovewhitelist @Member`\n"
+        "`!cviewwhitelist`\n"
+        "`!cclearwhitelist`"
+    ),
+
+    "moderation": (
+        "أوامر الإدارة",
+        "`!cclear العدد`\n"
+        "`!cclearme العدد`\n"
+        "`!cunbanall confirm`\n"
+        "`!cunmuteall confirm`"
+    )
+}
+
+
+class HelpSelect(discord.ui.Select):
+
+    def __init__(self):
+
+        super().__init__(
+            placeholder="اختر قائمة الأوامر",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=value[0],
+                    value=key
+                )
+                for key, value
+                in HELP_COMMANDS.items()
+            ]
+        )
+
+    async def callback(self, interaction):
+
+        title, description = HELP_COMMANDS[
+            self.values[0]
+        ]
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=0x4263A8
+        )
+
+        embed.set_footer(
+            text="EBON • Fox Guard"
+        )
+
+        await interaction.response.edit_message(
+            embed=embed,
+            view=self.view
+        )
+
+
+class HelpView(discord.ui.View):
+
+    def __init__(self):
+
+        super().__init__(timeout=180)
+        self.add_item(HelpSelect())
+
+
+@bot.command(name="chelp")
+async def chelp_cmd(ctx):
+
+    embed = discord.Embed(
+        title="Fox Guard — Commands",
+        description=(
+            "اختر القسم من القائمة بالأسفل "
+            "لعرض الأوامر."
+        ),
+        color=0x4263A8
+    )
+
+    embed.set_footer(
+        text="EBON • Fox Guard"
+    )
+
+    await ctx.send(
+        embed=embed,
+        view=HelpView()
+    )
+
+
+# ==========================================
+# 16. حماية الشات والروابط والسبام
+# ==========================================
+
+LINK_REGEX = re.compile(
+    r"(https?://|www\.|discord\.gg/|"
+    r"discord\.com/invite/|"
+    r"discordapp\.com/invite/)",
+    re.IGNORECASE
+)
+
+MEDIA_EXTS = (
+    ".png", ".jpg", ".jpeg", ".gif",
+    ".webp", ".mp4", ".mov", ".webm"
+)
+
+
+def message_has_media(message):
+
+    return bool(message.attachments) or any(
+        ext in message.content.lower()
+        for ext in MEDIA_EXTS
+    )
+
+
+async def timeout_member(member, minutes, reason):
+
+    if (
+        not isinstance(member, discord.Member)
+        or not member.guild.me
+        or member.top_role >= member.guild.me.top_role
+    ):
+        return
+
+    try:
+
+        await member.timeout(
+            discord.utils.utcnow()
+            + timedelta(minutes=minutes),
+            reason=reason
+        )
+
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_message(message):
+
     if message.author.bot or not message.guild:
         return
 
     guild = message.guild
     data = await bot.cfg(guild.id)
-    mods = data.get("modules", {})
+    modules = data["modules"]
 
-    # 1. فحص الروابط: حذف فوري + تايم أوت لغير الإداريين (وغير الموثوقين)
-    is_admin = isinstance(message.author, discord.Member) and (
+    is_admin = (
         message.author.guild_permissions.administrator
         or message.author.guild_permissions.manage_messages
     )
-    is_ignored_ch = message.channel.id in data.get("ignored_channels", [])
-    trusted = await is_trusted(guild, message.author)
+
+    trusted = await is_trusted(
+        guild,
+        message.author
+    )
+
+    ignored = (
+        message.channel.id
+        in data["ignored_channels"]
+    )
+
+    # منع الروابط
 
     if (
-        mods.get("anti_links", True)
+        modules.get("anti_links", True)
         and not is_admin
         and not trusted
-        and not is_ignored_ch
+        and not ignored
         and LINK_REGEX.search(message.content)
     ):
-        timeout_mins = data.get("timeout_minutes", 30)
+
         try:
             await message.delete()
+
         except discord.HTTPException:
             pass
 
-        if isinstance(message.author, discord.Member) and guild.me:
-            if message.author.top_role.position < guild.me.top_role.position:
-                try:
-                    await message.author.timeout(
-                        discord.utils.utcnow() + timedelta(minutes=timeout_mins),
-                        reason="[Fox Guard] إرسال رابط غير مسموح به",
-                    )
-                except discord.HTTPException:
-                    pass
+        await timeout_member(
+            message.author,
+            data["timeout_minutes"],
+            "إرسال رابط غير مسموح"
+        )
 
         try:
+
             await message.channel.send(
-                f"🚫 {message.author.mention} تم حذف رسالتك وإعطاؤك تايم أوت لمدة **{timeout_mins}** دقيقة بسبب إرسال رابط.",
-                delete_after=5,
+                f"🚫 {message.author.mention} "
+                "يمنع إرسال الروابط.",
+                delete_after=5
             )
+
         except discord.HTTPException:
             pass
 
         await diag_log(
             guild,
-            f"منع رابط وتايم أوت | {message.author} (`{message.author.id}`) في <#{message.channel.id}>",
+            f"رابط ممنوع | {message.author.id}"
         )
+
         return
 
-    # 2. الرياكشن التلقائي المحدد في الإعدادات الثابتة
-    if message.channel.id == REACTION_CHANNEL_ID and _message_has_media(message):
-        for em in get_reaction_emojis(guild):
-            try:
-                await message.add_reaction(em)
-            except discord.HTTPException:
-                pass
+    # أوامر الإدارة قبل حذف النصوص
 
-    # 3. الرياكشن التلقائي المضاف عبر caddreaction
-    auto_react_emoji = data.get("auto_reactions", {}).get(str(message.channel.id))
-    if auto_react_emoji and _message_has_media(message):
+    if is_admin and message.content.startswith(
+        COMMAND_PREFIX
+    ):
+
+        ctx = await bot.get_context(message)
+
+        if ctx.valid:
+
+            await bot.invoke(ctx)
+            return
+
+    # الرياكشن التلقائي الثابت
+
+    if (
+        message.channel.id == REACTION_CHANNEL_ID
+        and message_has_media(message)
+    ):
+
+        for emoji_id in REACTION_EMOJI_IDS:
+
+            emoji = guild.get_emoji(emoji_id)
+
+            if emoji:
+
+                try:
+                    await message.add_reaction(emoji)
+
+                except discord.HTTPException:
+                    pass
+
+    # الرياكشن التلقائي المخصص
+
+    emoji = data["auto_reactions"].get(
+        str(message.channel.id)
+    )
+
+    if emoji and message_has_media(message):
+
         try:
-            await message.add_reaction(auto_react_emoji)
+            await message.add_reaction(emoji)
+
         except discord.HTTPException:
             pass
 
-    # 4. الحذف التلقائي للرسائل غير الميديا عبر caddclearchat
-    if message.channel.id in data.get("auto_clear", []) and not _message_has_media(message):
+    # حذف النصوص من رومات الميديا
+
+    if (
+        message.channel.id in data["auto_clear"]
+        and not message_has_media(message)
+    ):
+
         try:
             await message.delete()
             return
+
         except discord.HTTPException:
             pass
 
-    # 5. نظام الخط التلقائي عبر cline
-    line_url = data.get("lines", {}).get(str(message.channel.id))
+    # الخط التلقائي
+
+    line_url = data["lines"].get(
+        str(message.channel.id)
+    )
+
     if line_url:
+
         try:
             await message.channel.send(line_url)
+
         except discord.HTTPException:
             pass
 
-    # 6. مكافحة السبام
-    if mods.get("anti_spam", True) and not is_admin and not trusted and not is_ignored_ch:
+    # حماية السبام
+
+    if (
+        modules.get("anti_spam", True)
+        and not is_admin
+        and not trusted
+        and not ignored
+    ):
+
         now = time.time()
-        bucket = (guild.id, message.author.id)
-        bot.spam[bucket] = [t for t in bot.spam[bucket] if now - t < data.get("spam_window", 4)]
+
+        bucket = (
+            guild.id,
+            message.author.id
+        )
+
+        bot.spam[bucket] = [
+            t for t in bot.spam[bucket]
+            if now - t < data["spam_window"]
+        ]
+
         bot.spam[bucket].append(now)
-        if len(bot.spam[bucket]) >= data.get("spam_msgs", 5):
+
+        if len(bot.spam[bucket]) >= data["spam_msgs"]:
+
             bot.spam[bucket].clear()
-            if isinstance(message.author, discord.Member) and guild.me:
-                if message.author.top_role.position < guild.me.top_role.position:
-                    try:
-                        await message.author.timeout(
-                            discord.utils.utcnow() + timedelta(minutes=data.get("timeout_minutes", 30)),
-                            reason="[Fox Guard] سبام متكرر",
-                        )
-                    except discord.HTTPException:
-                        pass
+
+            await timeout_member(
+                message.author,
+                data["timeout_minutes"],
+                "سبام متكرر"
+            )
+
+            return
 
     await bot.process_commands(message)
 
+
+# ==========================================
+# 17. معالجة أخطاء الأوامر
+# ==========================================
+
+@bot.event
+async def on_command_error(ctx, error):
+
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    if isinstance(error, commands.MissingPermissions):
+
+        return await ctx.reply(
+            "❌ لا تملك الصلاحية المطلوبة.",
+            delete_after=5
+        )
+
+    if isinstance(
+        error,
+        commands.CommandOnCooldown
+    ):
+
+        return await ctx.reply(
+            "⏳ انتظر قليلاً قبل استخدام الأمر مجدداً.",
+            delete_after=5
+        )
+
+    if isinstance(
+        error,
+        (
+            commands.MissingRequiredArgument,
+            commands.BadArgument
+        )
+    ):
+
+        if ctx.command and ctx.command.name == "قول":
+
+            return await ctx.reply(
+                "طريقة الاستخدام:\n"
+                "`!قول #الروم الكلام`"
+            )
+
+        return await ctx.reply(
+            "❌ تأكد من كتابة الأمر بالشكل الصحيح."
+        )
+
+    original = getattr(error, "original", error)
+
+    if isinstance(original, discord.Forbidden):
+
+        return await ctx.reply(
+            "❌ البوت لا يملك الصلاحية المطلوبة."
+        )
+
+    print(f"COMMAND ERROR: {error}")
+
+
+# ==========================================
+# 18. تشغيل البوت
+# ==========================================
+
 if __name__ == "__main__":
+
     if not DISCORD_TOKEN:
-        raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
+
+        raise RuntimeError(
+            "DISCORD_TOKEN غير مضبوط في متغيرات البيئة."
+        )
+
     bot.run(DISCORD_TOKEN)
