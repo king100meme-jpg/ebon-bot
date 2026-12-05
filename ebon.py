@@ -30,19 +30,7 @@ DEFAULT_SHOP_PRESETS = [
     {"name": "Shadow Crest", "price": 1200, "category": "role", "color": 0x9B59B6},
 ]
 
-REACTION_CHANNEL_ID = 1559179188987109527
-
-REACTION_EMOJI_IDS = [
-    1564627151246856362,
-    1567208015491244233,
-    1564620348295614495,
-]
-
-VOICE_CHANNEL_ID = 1559179127389691945
-VOICE_CHECK_INTERVAL = 60
-
 NUKE_LOG_CHANNEL_ID = 1573623918839992370
-
 OWNER_FATHER_ID = 292784680330330112
 
 PERMANENT_WHITELIST_USERS = [
@@ -54,7 +42,12 @@ PERMANENT_WHITELIST_USERS = [
     983922758251577435,
 ]
 
-intents = discord.Intents.all()
+intents = discord.Intents.default()
+intents.guilds = True
+intents.members = True
+intents.messages = True
+intents.message_content = True
+intents.invites = True
 
 GAMES = {
     "Rob Run": "🏃",
@@ -206,6 +199,7 @@ class GuardDB:
             self.conn = await aiosqlite.connect(self.path)
             await self.conn.execute("PRAGMA journal_mode=WAL;")
             await self.conn.execute("PRAGMA synchronous=NORMAL;")
+            await self.conn.execute("PRAGMA cache_size=-4000;")
 
             await self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS configs (
@@ -277,6 +271,7 @@ class GuardDB:
                 row = await cur.fetchone()
 
         cfg = json.loads(json.dumps(DEFAULT_CFG))
+        changed = False
 
         if row:
             try:
@@ -284,13 +279,18 @@ class GuardDB:
                 cfg.update({k: v for k, v in loaded.items() if k != "modules"})
                 cfg["modules"].update(loaded.get("modules", {}))
             except json.JSONDecodeError:
-                pass
+                changed = True
+        else:
+            changed = True
 
         for uid in PERMANENT_WHITELIST_USERS:
             if uid not in cfg["trusted_users"]:
                 cfg["trusted_users"].append(uid)
+                changed = True
 
-        await self.save_cfg(guild_id, cfg)
+        if changed:
+            await self.save_cfg(guild_id, cfg)
+
         return cfg
 
     async def save_cfg(self, guild_id, cfg):
@@ -316,36 +316,12 @@ class GuardDB:
                 WHERE guild_id = ? AND id NOT IN (
                     SELECT id FROM backups
                     WHERE guild_id = ?
-                    ORDER BY id DESC LIMIT 5
+                    ORDER BY id DESC LIMIT 3
                 )
                 """,
                 (guild_id, guild_id),
             )
             await self.conn.commit()
-
-    async def get_backup(self, guild_id, backup_id=None):
-        async with self._lock:
-            if backup_id:
-                query = "SELECT id, created_at, snapshot FROM backups WHERE guild_id = ? AND id = ?"
-                params = (guild_id, backup_id)
-            else:
-                query = "SELECT id, created_at, snapshot FROM backups WHERE guild_id = ? ORDER BY id DESC LIMIT 1"
-                params = (guild_id,)
-
-            async with self.conn.execute(query, params) as cur:
-                row = await cur.fetchone()
-
-        if not row:
-            return None
-        return {"id": row[0], "created_at": row[1], "data": json.loads(row[2])}
-
-    async def list_backups(self, guild_id):
-        async with self._lock:
-            async with self.conn.execute(
-                "SELECT id, created_at FROM backups WHERE guild_id = ? ORDER BY id DESC LIMIT 5",
-                (guild_id,),
-            ) as cur:
-                return await cur.fetchall()
 
     async def get_user_stats(self, guild_id: int, user_id: int) -> dict:
         async with self._lock:
@@ -522,7 +498,7 @@ def safe_game_role(guild, role):
     )
 
 
-class EbonGameSelect(discord.ui.Select):
+class YoruGameSelect(discord.ui.Select):
 
     def __init__(self):
         options = [
@@ -531,7 +507,7 @@ class EbonGameSelect(discord.ui.Select):
         ]
         super().__init__(
             placeholder="اختار لعبتك",
-            custom_id="ebon_games_select_v1",
+            custom_id="yoru_games_select_v1",
             min_values=0,
             max_values=len(options),
             options=options,
@@ -571,10 +547,10 @@ class EbonGameSelect(discord.ui.Select):
 
                     if game in selected:
                         if role not in member.roles:
-                            await member.add_roles(role, reason="EBON Game Roles")
+                            await member.add_roles(role, reason="Yoru Game Roles")
                         added.append(game)
                     elif role in member.roles:
-                        await member.remove_roles(role, reason="EBON Game Roles")
+                        await member.remove_roles(role, reason="Yoru Game Roles")
                         removed.append(game)
 
                 result = "**تم تحديث رتب ألعابك 🎮**\n"
@@ -601,11 +577,11 @@ class EbonGameSelect(discord.ui.Select):
                 )
 
 
-class EbonGameView(discord.ui.View):
+class YoruGameView(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=None)
-        self.add_item(EbonGameSelect())
+        self.add_item(YoruGameSelect())
 
 
 class EventJoinView(discord.ui.View):
@@ -671,21 +647,19 @@ class FoxGuardBot(commands.Bot):
         self.joins = defaultdict(list)
         self.spam = defaultdict(list)
         self.xp_cooldowns = {}
+        self.msg_counters = defaultdict(int)
         self.recent_punished = set()
         self.actor_locks = defaultdict(asyncio.Lock)
-        self.voice_lock = asyncio.Lock()
 
     async def setup_hook(self):
         await self.db.init()
         self.cleanup_task.start()
-        self.keep_voice_alive_task.start()
         self.auto_backup_task.start()
-        self.add_view(EbonGameView())
+        self.add_view(YoruGameView())
         self.add_view(EventJoinView(self.db))
 
     async def close(self):
         self.cleanup_task.cancel()
-        self.keep_voice_alive_task.cancel()
         self.auto_backup_task.cancel()
         await self.db.close()
         await super().close()
@@ -693,7 +667,7 @@ class FoxGuardBot(commands.Bot):
     async def cfg(self, guild_id, force_reload=False):
         now = time.time()
         cached = self.cfg_cache.get(guild_id)
-        if not force_reload and cached and now - cached[0] < 3.0:
+        if not force_reload and cached and now - cached[0] < 10.0:
             return cached[1]
 
         data = await self.db.get_cfg(guild_id)
@@ -708,7 +682,7 @@ class FoxGuardBot(commands.Bot):
         await self.db.save_cfg(guild_id, data)
         self.cfg_cache[guild_id] = (time.time(), data)
 
-    @tasks.loop(minutes=5)
+    @tasks.loop(minutes=10)
     async def cleanup_task(self):
         now = time.time()
         for store, window in [
@@ -721,12 +695,7 @@ class FoxGuardBot(commands.Bot):
                 if not store[key]:
                     del store[key]
 
-    @tasks.loop(seconds=VOICE_CHECK_INTERVAL)
-    async def keep_voice_alive_task(self):
-        await self.wait_until_ready()
-        await ensure_voice_channel()
-
-    @tasks.loop(hours=6)
+    @tasks.loop(hours=12)
     async def auto_backup_task(self):
         await self.wait_until_ready()
         for guild in self.guilds:
@@ -845,30 +814,12 @@ async def diag_log(guild, text):
             pass
 
 
-async def ensure_voice_channel():
-    channel = bot.get_channel(VOICE_CHANNEL_ID)
-    if not isinstance(channel, discord.VoiceChannel):
-        return
-
-    async with bot.voice_lock:
-        vc = channel.guild.voice_client
-        try:
-            if vc and vc.is_connected():
-                if vc.channel != channel:
-                    await vc.move_to(channel)
-                return
-
-            await channel.connect(reconnect=True, self_deaf=True)
-        except Exception as e:
-            await diag_log(channel.guild, f"VOICE ERROR | {e}")
-
-
 async def get_actor(guild, action, target_id=None, window=5.0):
     if not guild.me or not guild.me.guild_permissions.view_audit_log:
         return None
 
     try:
-        async for entry in guild.audit_logs(limit=4, action=action):
+        async for entry in guild.audit_logs(limit=2, action=action):
             age = (discord.utils.utcnow() - entry.created_at).total_seconds()
             if age <= window:
                 if target_id is None or getattr(entry.target, "id", None) == target_id:
@@ -987,8 +938,6 @@ async def on_ready():
     for g in bot.guilds:
         await cache_guild_invites(g)
         await ensure_default_shop_items(g)
-    await asyncio.sleep(3)
-    await ensure_voice_channel()
 
 
 @bot.event
@@ -1001,24 +950,6 @@ async def on_invite_create(invite: discord.Invite):
 async def on_invite_delete(invite: discord.Invite):
     if invite.guild:
         await cache_guild_invites(invite.guild)
-
-
-@bot.event
-async def on_voice_state_update(member, before, after):
-    if bot.user and member.id == bot.user.id:
-        if after.channel is None or after.channel.id != VOICE_CHANNEL_ID:
-            await asyncio.sleep(2)
-            await ensure_voice_channel()
-        return
-
-    if before.channel and after.channel is None:
-        actor = await get_actor(
-            member.guild,
-            discord.AuditLogAction.member_disconnect,
-            member.id,
-            window=4.0,
-        )
-        await enforce_defense(member.guild, actor, "anti_nuke", "فصل غير مصرح من الصوت")
 
 
 @bot.event
@@ -1250,11 +1181,13 @@ async def on_message(message: discord.Message):
     if not message.content.startswith(COMMAND_PREFIX):
         now = time.time()
         key = (guild_id, user_id)
-        stats = await bot.db.get_user_stats(guild_id, user_id)
-        stats["messages_count"] += 1
+        bot.msg_counters[key] += 1
 
-        if now - bot.xp_cooldowns.get(key, 0.0) >= 20.0:
+        if now - bot.xp_cooldowns.get(key, 0.0) >= 25.0:
             bot.xp_cooldowns[key] = now
+            stats = await bot.db.get_user_stats(guild_id, user_id)
+            stats["messages_count"] += bot.msg_counters[key]
+            bot.msg_counters[key] = 0
             stats["xp"] += random.randint(10, 20)
             stats["balance"] += random.randint(5, 12)
 
@@ -1280,8 +1213,6 @@ async def on_message(message: discord.Message):
                         await message.channel.send(embed=lvl_embed)
                 except discord.HTTPException:
                     pass
-        else:
-            await bot.db.upsert_user_stats(guild_id, user_id, stats)
 
     await bot.process_commands(message)
 
@@ -1297,7 +1228,7 @@ async def games_cmd(ctx):
     embed = discord.Embed(
         title="اختار لعبتك",
         description=(
-            "**حياك الله في مجتمع EBON**\n\n"
+            "**حياك الله في مجتمع Yoru**\n\n"
             "اختر الألعاب اللي تلعبها من القائمة "
             "بالأسفل للحصول على رتبها والتجمع "
             "مع اللاعبين.\n\n"
@@ -1309,8 +1240,8 @@ async def games_cmd(ctx):
     if ctx.guild.icon:
         embed.set_thumbnail(url=ctx.guild.icon.url)
 
-    embed.set_footer(text="EBON • Gaming Community")
-    await ctx.send(embed=embed, view=EbonGameView())
+    embed.set_footer(text="Yoru • Gaming Community")
+    await ctx.send(embed=embed, view=YoruGameView())
 
     try:
         await ctx.message.delete()
