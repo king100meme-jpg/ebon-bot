@@ -126,6 +126,10 @@ def build_banner_file(embed: discord.Embed, path: str = BANNER_IMAGE_PATH) -> di
     return None
 
 
+def format_welcome_header(member: discord.Member, inviter_mention: str) -> str:
+    return f"hey: {member.mention}\nInvited by: {inviter_mention}"
+
+
 def build_yoru_welcome_embed(member: discord.Member, inviter_label: str) -> discord.Embed:
     ch1 = f"<#{WELCOME_CHECK_CHANNEL_1}>"
     ch2 = f"<#{WELCOME_CHECK_CHANNEL_2}>"
@@ -1144,7 +1148,7 @@ async def on_member_join(member):
             inviter_mention, inviter_label = await detect_inviter_mention(guild)
             embed = build_yoru_welcome_embed(member, inviter_label)
             banner_file = build_banner_file(embed)
-            content_text = f"{member.mention}\nانفايت او الشخص الي ارسله : {inviter_mention}"
+            content_text = format_welcome_header(member, inviter_mention)
 
             try:
                 if banner_file:
@@ -1390,7 +1394,7 @@ async def testwelcome_cmd(ctx, member: discord.Member = None):
     owner_mention = f"<@{ctx.guild.owner_id}>" if ctx.guild.owner_id else "Owner"
     embed = build_yoru_welcome_embed(target, str(ctx.author))
     banner_file = build_banner_file(embed)
-    content_text = f"{target.mention}\nانفايت او الشخص الي ارسله : {owner_mention}"
+    content_text = format_welcome_header(target, owner_mention)
 
     if banner_file:
         await ctx.reply(content=content_text, embed=embed, file=banner_file)
