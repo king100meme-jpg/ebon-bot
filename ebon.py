@@ -20,6 +20,16 @@ DB_PATH = os.getenv("GUARD_DB_PATH", "fox_guard.db")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BANNER_IMAGE_PATH = "banner.jpg"
 
+WELCOME_CHECK_CHANNEL_1 = 1559188316241535016
+WELCOME_CHECK_CHANNEL_2 = 1576202523235065907
+WELCOME_SUPPORT_CHANNEL_ID = 1561725469861224488
+WELCOME_EMBED_COLOR = 0xE89BB0
+
+DEFAULT_SHOP_PRESETS = [
+    {"name": "VIP", "price": 500, "category": "role", "color": 0xF1C40F},
+    {"name": "Shadow Crest", "price": 1200, "category": "role", "color": 0x9B59B6},
+]
+
 REACTION_CHANNEL_ID = 1559179188987109527
 
 REACTION_EMOJI_IDS = [
@@ -71,7 +81,7 @@ DEFAULT_CFG = {
     "timeout_minutes": 30,
     "welcome_channel_id": 0,
     "welcome_enabled": True,
-    "welcome_message": "أهلاً بك {mention} في سيرفر **{server}**! أنت العضو رقم `#{count}`.",
+    "welcome_message": "نورت بسيرفر Yoru 🌙",
     "modules": {
         "anti_nuke": True,
         "anti_raid": True,
@@ -115,21 +125,37 @@ def recalculate_level_from_xp(current_level: int, current_xp: int) -> tuple[int,
     return level, xp
 
 
-def format_welcome_text(template: str, member: discord.Member) -> str:
-    return (
-        template.replace("{user}", member.name)
-        .replace("{mention}", member.mention)
-        .replace("{server}", member.guild.name)
-        .replace("{count}", str(member.guild.member_count))
-    )
-
-
 def build_banner_file(embed: discord.Embed, path: str = BANNER_IMAGE_PATH) -> discord.File | None:
     if path and os.path.exists(path):
         filename = os.path.basename(path)
         embed.set_image(url=f"attachment://{filename}")
         return discord.File(path, filename=filename)
     return None
+
+
+def build_yoru_welcome_embed(member: discord.Member, inviter_label: str) -> discord.Embed:
+    ch1 = f"<#{WELCOME_CHECK_CHANNEL_1}>"
+    ch2 = f"<#{WELCOME_CHECK_CHANNEL_2}>"
+    support_ch = f"<#{WELCOME_SUPPORT_CHANNEL_ID}>"
+
+    description = (
+        "نورت بسيرفر Yoru 🌙\n\n"
+        "لاتنسى تشوف :\n"
+        f"{ch1}\n"
+        f"{ch2}\n\n"
+        f"إذا احتجت مساعدة تواصل مع الدعم:  {support_ch}"
+    )
+
+    embed = discord.Embed(
+        title="👋 Welcome!",
+        description=description,
+        color=WELCOME_EMBED_COLOR,
+        timestamp=datetime.now(timezone.utc),
+    )
+    if member.display_avatar:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text=f"Invited by {inviter_label}")
+    return embed
 
 
 def create_guild_snapshot(guild: discord.Guild) -> dict:
@@ -640,6 +666,7 @@ class FoxGuardBot(commands.Bot):
         )
         self.db = GuardDB(DB_PATH)
         self.cfg_cache = {}
+        self.invites_cache: dict[int, dict[str, int]] = {}
         self.nuke_hits = defaultdict(list)
         self.joins = defaultdict(list)
         self.spam = defaultdict(list)
@@ -714,8 +741,73 @@ bot = FoxGuardBot()
 
 
 # ==========================================
-# 5. أدوات الحماية واللوق
+# 5. أدوات الحماية والدعوات واللوق
 # ==========================================
+
+async def cache_guild_invites(guild: discord.Guild):
+    if not guild.me or not guild.me.guild_permissions.manage_guild:
+        return
+    try:
+        invites = await guild.invites()
+        bot.invites_cache[guild.id] = {inv.code: (inv.uses or 0) for inv in invites}
+    except discord.HTTPException:
+        pass
+
+
+async def detect_inviter_mention(guild: discord.Guild) -> tuple[str, str]:
+    owner_mention = f"<@{guild.owner_id}>" if guild.owner_id else "Owner"
+    if not guild.me or not guild.me.guild_permissions.manage_guild:
+        return owner_mention, owner_mention
+
+    before_map = bot.invites_cache.get(guild.id, {})
+    try:
+        current_invites = await guild.invites()
+    except discord.HTTPException:
+        return owner_mention, owner_mention
+
+    after_map = {inv.code: (inv.uses or 0) for inv in current_invites}
+    bot.invites_cache[guild.id] = after_map
+
+    for inv in current_invites:
+        prev_uses = before_map.get(inv.code, 0)
+        curr_uses = inv.uses or 0
+        if curr_uses > prev_uses and inv.inviter:
+            return inv.inviter.mention, str(inv.inviter)
+
+    return owner_mention, owner_mention
+
+
+async def ensure_default_shop_items(guild: discord.Guild):
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        return
+
+    existing_items = await bot.db.list_shop_items(guild.id)
+    existing_names = {name.lower() for _, _, name, _, _ in existing_items}
+
+    for preset in DEFAULT_SHOP_PRESETS:
+        if preset["name"].lower() in existing_names:
+            continue
+
+        role = discord.utils.get(guild.roles, name=preset["name"])
+        if not role:
+            try:
+                role = await guild.create_role(
+                    name=preset["name"],
+                    color=discord.Color(preset["color"]),
+                    reason="إضافة رتبة متجر افتراضية",
+                )
+            except discord.Forbidden:
+                continue
+
+        if role < guild.me.top_role:
+            await bot.db.add_shop_item(
+                guild.id,
+                role.id,
+                preset["name"],
+                preset["price"],
+                preset["category"],
+            )
+
 
 async def is_trusted(guild, user):
     if not user:
@@ -892,8 +984,23 @@ def has_dangerous_perms(perms):
 async def on_ready():
     print(f"✅ Fox Guard ONLINE: {bot.user}")
     await bot.change_presence(activity=discord.Game(name="انا من صنع العم فوكس"))
+    for g in bot.guilds:
+        await cache_guild_invites(g)
+        await ensure_default_shop_items(g)
     await asyncio.sleep(3)
     await ensure_voice_channel()
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite):
+    if invite.guild:
+        await cache_guild_invites(invite.guild)
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite):
+    if invite.guild:
+        await cache_guild_invites(invite.guild)
 
 
 @bot.event
@@ -1103,17 +1210,16 @@ async def on_member_join(member):
     if data.get("welcome_enabled", True) and data.get("welcome_channel_id"):
         w_channel = guild.get_channel(data["welcome_channel_id"])
         if isinstance(w_channel, discord.TextChannel):
-            embed = discord.Embed(
-                title="مرحباً بك",
-                description=format_welcome_text(data["welcome_message"], member),
-                color=0x2B2D31,
-                timestamp=datetime.now(timezone.utc),
-            )
-            if member.display_avatar:
-                embed.set_thumbnail(url=member.display_avatar.url)
-            embed.set_footer(text=guild.name)
+            inviter_mention, inviter_label = await detect_inviter_mention(guild)
+            embed = build_yoru_welcome_embed(member, inviter_label)
+            banner_file = build_banner_file(embed)
+            content_text = f"{member.mention}\nانفايت او الشخص الي ارسله : {inviter_mention}"
+
             try:
-                await w_channel.send(embed=embed)
+                if banner_file:
+                    await w_channel.send(content=content_text, embed=embed, file=banner_file)
+                else:
+                    await w_channel.send(content=content_text, embed=embed)
             except discord.HTTPException:
                 pass
 
@@ -1324,13 +1430,14 @@ async def cremovereaction_cmd(ctx, channel: discord.TextChannel = None):
 @bot.command(name="setwelcome")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
-async def setwelcome_cmd(ctx, channel: discord.TextChannel, *, message: str):
+async def setwelcome_cmd(ctx, channel: discord.TextChannel, *, message: str = "نورت بسيرفر Yoru 🌙"):
     data = await bot.cfg(ctx.guild.id)
     data["welcome_channel_id"] = channel.id
     data["welcome_message"] = message
     data["welcome_enabled"] = True
     await bot.set_cfg(ctx.guild.id, data)
-    await ctx.reply(f"✅ تم تعيين روم الولكم إلى {channel.mention} وتحديث الرسالة.")
+    await cache_guild_invites(ctx.guild)
+    await ctx.reply(f"✅ تم تعيين روم الولكم إلى {channel.mention} وتفعيل النظام.")
 
 
 @bot.command(name="togglewelcome")
@@ -1349,15 +1456,15 @@ async def togglewelcome_cmd(ctx):
 @commands.has_permissions(administrator=True)
 async def testwelcome_cmd(ctx, member: discord.Member = None):
     target = member or ctx.author
-    data = await bot.cfg(ctx.guild.id)
-    embed = discord.Embed(
-        title="معاينة رسالة الولكم",
-        description=format_welcome_text(data["welcome_message"], target),
-        color=0x2B2D31,
-    )
-    if target.display_avatar:
-        embed.set_thumbnail(url=target.display_avatar.url)
-    await ctx.reply(embed=embed)
+    owner_mention = f"<@{ctx.guild.owner_id}>" if ctx.guild.owner_id else "Owner"
+    embed = build_yoru_welcome_embed(target, str(ctx.author))
+    banner_file = build_banner_file(embed)
+    content_text = f"{target.mention}\nانفايت او الشخص الي ارسله : {owner_mention}"
+
+    if banner_file:
+        await ctx.reply(content=content_text, embed=embed, file=banner_file)
+    else:
+        await ctx.reply(content=content_text, embed=embed)
 
 
 @bot.command(name="rank", aliases=["level"])
