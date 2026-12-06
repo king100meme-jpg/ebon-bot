@@ -7,6 +7,8 @@ from discord import app_commands
 from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFilter
 
+ALERT_USER_ID: int = 292784680330330112
+
 
 def load_config() -> dict:
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -407,8 +409,6 @@ def build_panel_payload() -> tuple[discord.Embed, discord.File | None]:
 
 
 class StoreBot(commands.Bot):
-    FALLBACK_OWNER_ID: int = 292784680330330112
-
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -416,23 +416,6 @@ class StoreBot(commands.Bot):
         intents.invites = True
         super().__init__(command_prefix="!", intents=intents)
         self.invites_cache: dict[int, dict[str, int]] = {}
-
-    async def get_owner_mention(self, guild: discord.Guild) -> str:
-        owner_id = guild.owner_id or self.FALLBACK_OWNER_ID
-        if guild.owner is not None:
-            return guild.owner.mention
-        if owner_id:
-            member = guild.get_member(owner_id)
-            if member is not None:
-                return member.mention
-            try:
-                fetched_guild = await self.fetch_guild(guild.id)
-                if fetched_guild.owner_id:
-                    return f"<@{fetched_guild.owner_id}>"
-            except discord.HTTPException:
-                pass
-            return f"<@{owner_id}>"
-        return f"<@{self.FALLBACK_OWNER_ID}>"
 
     async def refresh_guild_invites(self, guild: discord.Guild):
         try:
@@ -507,8 +490,7 @@ class StoreBot(commands.Bot):
             f"Invited by: {inviter_text}",
         ]
         if is_unknown:
-            owner_mention = await self.get_owner_mention(member.guild)
-            lines.append(f"⚠️ لم يظهر من أرسل العضو — {owner_mention}")
+            lines.append(f"⚠️ لم يظهر من أرسل العضو — <@{ALERT_USER_ID}>")
 
         message_text = "\n".join(f"**{line}**" for line in lines)
 
