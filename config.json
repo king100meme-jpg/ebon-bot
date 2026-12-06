@@ -1,0 +1,13 @@
+{
+  "bot_token": "توكني",
+  "commands_channel_id": 0,
+  "welcome_channel_id": 123456789012345678,
+  "welcome_accent_color": "#e11d48",
+  "ticket_panel_channel_id": 1578297547032629308,
+  "ticket_category_id": 1578520453071507676,
+  "ticket_staff_role_id": 0,
+  "ticket_start_number": 19,
+  "ticket_image_file": "ticket_banner.png",
+  "ticket_image_url": "",
+  "embed_color": "#202225"
+}
